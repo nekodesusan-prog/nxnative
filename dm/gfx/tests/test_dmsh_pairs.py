@@ -22,9 +22,10 @@ import pso_offline
 
 def builder():
     # Use production functions without the CLI's translator/profile initialization.
-    names = {'load_pairs', 'vs_pad', 'vs_depth', 'shader_key', 'pair_keyed'}
+    names = {'load_pairs', 'partner_inputs', 'vs_pad', 'shader_key', 'pair_keyed'}
     tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
-    ns = dict(collections=collections, os=os, re=re, sys=sys, hashlib=hashlib)
+    import dmsh_entry
+    ns = dict(collections=collections, os=os, re=re, sys=sys, hashlib=hashlib, vs_depth=dmsh_entry.vs_depth)
     exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names],
                             type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
     return ns
@@ -74,7 +75,9 @@ class Pairing(unittest.TestCase):
         self.extra = self.package.parent / 'pso_pairs.tsv'
         self.extra.write_text('# BAHS\nv\tf1\nv\tf6\nv\tf1\n\n')
         self.ns = builder()
-        self.ns.update(out=str(self.root), PAIRS=self.ns['load_pairs'](self.g, self.package))
+        # output(): a finished shader's file as dmsh_build.py reads it back (from the compile cache there; from the folder here)
+        self.ns.update(out=str(self.root), PAIRS=self.ns['load_pairs'](self.g, self.package),
+                       output=lambda target, name: (self.root / name).read_bytes() if (self.root / name).is_file() else None)
         for key, loc in [('f0', 0), ('f1', 1), ('f6', 6)]:
             src = pixel(loc)
             if not loc: src = src.replace('    float4 missing [[user(locn0)]];\n', '').replace('in.v0 + in.missing', 'in.v0')
@@ -82,6 +85,10 @@ class Pairing(unittest.TestCase):
 
     def test_split_fallback_union_and_defaults(self):
         self.assertEqual(self.ns['PAIRS'], {'v': {'f0', 'f1', 'f6'}})
+        # Padding readers must still include # cover rows even though pso_offline/pso_prebuild skip them.
+        self.g.table('shader_pairs.tsv').write_text('# kind: evidence\nv\tf0\n# cover: single-stage padding pairs\nv\tf6\n')
+        self.assertEqual(self.ns['load_pairs'](self.g, self.package), {'v': {'f0', 'f1', 'f6'}})
+        self.assertEqual(pso_offline.read_pairs(self.g.table('shader_pairs.tsv').read_bytes()), [('v', 'f0')])
         src, pad = self.ns['vs_pad']('v', VS)
         self.assertEqual(pad, [1, 6])
         for loc in pad:
@@ -104,6 +111,36 @@ class Pairing(unittest.TestCase):
         self.g.table('pso_pairs.tsv').write_text('v\tf1\n')
         self.assertNotEqual(missing, present)
         self.assertNotEqual(present, dmsh_chain.inputs(self.g))
+
+    def test_mesh_pairs_from_record_and_hand_table(self):
+        manifest = self.g.table('pso_manifest.tsv')
+        self.assertEqual(dmsh_chain.mesh_pairs(self.g), set())
+        before = dmsh_chain.inputs(self.g)
+        manifest.write_text('# prewarm list\nS\tv_b\t0\nR\t00ff\nM\t-\t00ff\n')   # no G rows: the digest stays, so recording other pipelines again rebuilds nothing
+        self.assertEqual(dmsh_chain.inputs(self.g), before)
+        manifest.write_text('S\tv_b\t0\nG\t1111111111111111\t2222222222222222\nG\t1111111111111111\t2222222222222222\n')
+        self.g.table('geo_mesh.tsv').write_text('# kind: evidence  hand rows\n3333333333333333\t2222222222222222\n')
+        self.assertEqual(dmsh_chain.mesh_pairs(self.g), {('1111111111111111', '2222222222222222'), ('3333333333333333', '2222222222222222')})
+        recorded = dmsh_chain.inputs(self.g)
+        self.assertNotEqual(recorded, before)
+        manifest.write_text('G\t1111111111111111\t2222222222222222\nS\tv_b\t0\nR\t00ff\n')   # order and other rows do not count
+        self.assertEqual(dmsh_chain.inputs(self.g), recorded)
+        import gzip
+        gz = self.g.table('pso_manifest.tsv.gz')
+        gz.write_bytes(gzip.compress(manifest.read_bytes(), compresslevel=6, mtime=0))
+        manifest.unlink()
+        self.assertEqual(dmsh_chain.mesh_pairs(self.g), {('1111111111111111', '2222222222222222'), ('3333333333333333', '2222222222222222')})
+        self.assertEqual(dmsh_chain.inputs(self.g), recorded)   # compressed manifest produces identical profile input digest
+
+    def test_mesh_pairs_from_the_split_geometry_pairs(self):   # every vertex / geometry pair of a variation (geo_pairs.tsv): the profile's, else the split's copy beside the package
+        split_copy = self.package.parent / 'geo_pairs.tsv'
+        split_copy.write_text('# kind: evidence  split\n4444444444444444\t2222222222222222\n')
+        self.assertEqual(dmsh_chain.mesh_pairs(self.g), set())   # no package named: the profile only
+        self.assertEqual(dmsh_chain.mesh_pairs(self.g, str(self.package)), {('4444444444444444', '2222222222222222')})
+        before = dmsh_chain.inputs(self.g)
+        self.g.table('geo_pairs.tsv').write_text('5555555555555555\t2222222222222222\n')
+        self.assertEqual(dmsh_chain.mesh_pairs(self.g, str(self.package)), {('5555555555555555', '2222222222222222')})   # the profile's table wins
+        self.assertNotEqual(dmsh_chain.inputs(self.g), before)
 
     def test_vertex_cache_depends_on_extra_pairs_and_pixel_code(self):
         self.ns.update(FACTS={}, MAP_ROWS={}, MAP_CONFLICT_ROWS={}, TOOL_FP=b'tools', CODE_FP='code',
@@ -144,6 +181,73 @@ class Pairing(unittest.TestCase):
                            env=dict(os.environ, TMPDIR=str(self.root)), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(archive.is_file())
+
+
+class VariationPairs(unittest.TestCase):
+    def test_mesh_pairs_with_its_pixel_shader(self):   # NVN2: Ocarina of Time's foliage variations hold a mesh (with or without task / pixel) shader, no vertex shader
+        import shader_split as split
+        sh = lambda tag: (bytes([tag]) * 0x40, bytes([tag]) * 0x40)
+        found = [('a.bfsha#BNSH@0x10#var0', 'vs', *sh(1)), ('a.bfsha#BNSH@0x10#var0', 'ps', *sh(2)),
+                 ('a.bfsha#BNSH@0x10#var1', 'ms', *sh(3)), ('a.bfsha#BNSH@0x10#var1', 'ps', *sh(4)),
+                 ('a.bfsha#BNSH@0x10#var2', 'ms', *sh(5)),   # depth-only mesh: no 2-col pair, emits depth-only mesh triple
+                 ('a.bfsha#BNSH@0x10#var3', 'ts', *sh(6)), ('a.bfsha#BNSH@0x10#var3', 'ms', *sh(7)), ('a.bfsha#BNSH@0x10#var3', 'ps', *sh(8))]
+        k = lambda tag: split.skey(*sh(tag))
+        self.assertEqual(split.var_pairs(found), {
+            (k(1), k(2)), (k(3), k(4)), (k(7), k(8)),
+            ('-', k(3), k(4), 'mesh'), ('-', k(5), '-', 'mesh'), (k(6), k(7), k(8), 'mesh'),
+        })
+
+    def test_geometry_pairs(self):   # a variation with a vertex and a geometry shader: (vertex, geometry, 'geo'), for geo_pairs.tsv and its mesh library
+        import shader_split as split
+        sh = lambda tag: (bytes([tag]) * 0x40, bytes([tag]) * 0x40)
+        found = [('a.bfsha#BNSH@0x10#var28', 'vs', *sh(1)), ('a.bfsha#BNSH@0x10#var28', 'gs', *sh(2)), ('a.bfsha#BNSH@0x10#var28', 'ps', *sh(3)),
+                 ('a.bfsha#BNSH@0x10#var29', 'gs', *sh(4))]   # no vertex shader: no pair
+        k = lambda tag: split.skey(*sh(tag))
+        self.assertEqual(split.var_pairs(found), {(k(1), k(3)), (k(1), k(2), 'geo')})
+
+    def test_single_stage_bnsh_cover(self):
+        import struct
+        import shader_split as split
+
+        def nvn1(tag, reads=()):
+            ctl = bytes([tag]) * 0x40
+            sph = bytearray(0x80)
+            for loc in reads:
+                off = 0x18 + (loc // 4) * 4
+                word = struct.unpack_from('<I', sph, off)[0]
+                word |= 0xff << ((loc % 4) * 8)
+                struct.pack_into('<I', sph, off, word)
+            return ctl, bytes(0x30) + bytes(sph)
+
+        # Single-stage BNSH programs (Bayonetta 2, Bayonetta, Hades II): unpaired VS + unpaired PS get a greedy cover.
+        vs1, vs2 = nvn1(1), nvn1(2)
+        ps1, ps2 = nvn1(3, (0, 9)), nvn1(4, (0, 10))
+        found = [('/shader.dat/a.vso#BNSH@0x0#var0', 'vs', *vs1), ('/shader.dat/b.vso#BNSH@0x0#var0', 'vs', *vs2),
+                 ('/shader.dat/c.pso#BNSH@0x0#var0', 'ps', *ps1), ('/shader.dat/d.pso#BNSH@0x0#var0', 'ps', *ps2)]
+        keys = split.uniq_keys(found)
+        kv1, kv2, kp1, kp2 = (split.skey(*s) for s in (vs1, vs2, ps1, ps2))
+        self.assertEqual(split.var_pairs(found), set())
+        pairs, cover = split.separable_pairs(keys, split.var_pairs(found))
+        self.assertEqual(set(cover), {kp1, kp2})
+        self.assertEqual(pairs, {(kv1, kp1), (kv1, kp2), (kv2, kp1), (kv2, kp2)})
+
+        # Multi-stage BNSH with a depth-only VS variation: no unpaired BNSH PS, so depth-only VS stays unpadded.
+        multi = [('/m.bfsha#BNSH@0x0#var0', 'vs', *vs1), ('/m.bfsha#BNSH@0x0#var0', 'ps', *ps1),
+                 ('/m.bfsha#BNSH@0x0#var1', 'vs', *vs2)]
+        mkeys = split.uniq_keys(multi)
+        mpairs = split.var_pairs(multi)
+        self.assertEqual(split.separable_pairs(mkeys, mpairs), (set(), []))
+        self.assertEqual(split.separable_pairs(mkeys), (set(), []))
+
+        # Mixed: paired multi-stage BNSH stays excluded; only unpaired BNSH VS gets a cover of unpaired BNSH PS.
+        mixed = multi + [('/solo.pso#BNSH@0x0#var0', 'ps', *ps2)]
+        xkeys = split.uniq_keys(mixed)
+        xpairs = split.var_pairs(mixed)
+        self.assertEqual(split.separable_pairs(xkeys, xpairs), ({(kv2, kp2)}, [kp2]))
+        # Duplicate-key case: paired set still excludes keys whose chosen representative label differs.
+        dup_keys = {kv1: ('/other.bfsha#BNSH@0x0#var9', 'vs', *vs1), kp1: ('/other.bfsha#BNSH@0x0#var8', 'ps', *ps1),
+                    kv2: ('/m.bfsha#BNSH@0x0#var1', 'vs', *vs2)}
+        self.assertEqual(split.separable_pairs(dup_keys, {(kv1, kp1)}), (set(), []))
 
 
 if __name__ == '__main__': unittest.main()

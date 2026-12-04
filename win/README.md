@@ -8,9 +8,11 @@ Status: **an IPA built this way runs on a device.** Balatro was built on Windows
 Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (`metal 32023.850`) and the iPhoneOS 27.1 SDK from `Xcode_27.1.xip`:
 
 - **Shaders:** a test MSL shader compiles to `.metallib` for both `air64-apple-ios18.0` and macOS.
-- **Compile:** `win/compile_check.py` compiles all 134 app sources: host, NVN-on-Metal 4, libvpx, the iOS front end and `Launcher.m`.
-- **Link:** `ld64.lld` links the app with no undefined symbols. The SDK's stubs list only `arm64e`, and `arm64` links against them. With a synthetic rewritten module, `gen_embed.py`'s sections and the `-segprot` W segment come out as on a Mac.
+- **Compile:** `win/compile_check.py` compiles all 353 app sources (after the 2026-12 upstream merge): host, NVN-on-Metal 4, libvpx, dav1d (with its arm64 assembly), opus, the iOS front end and the `win/ios` stand-ins for its Swift sources.
+- **Link:** `ld64.lld` links the app with no undefined symbols (through a response file: the object list passes Windows' command-line limit). The SDK's stubs list only `arm64e`, and `arm64` links against them. With a synthetic rewritten module, `gen_embed.py`'s sections and the `-segprot` W segment come out as on a Mac.
 - **Unit tests:** `win/tests/test_win.py` passes.
+
+The upstream merge of 2026-12 (2,683 upstream commits) was checked as far as a PC with no game and no device can: the app compiles and links, the tests and `dm/tools/tests/test_docs.py` pass, the tool lock matches, and the NSP script loads under the driver. No game has been built or played on it yet.
 
 ## How each macOS step is replaced
 
@@ -18,17 +20,20 @@ Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (
 |---|---|---|
 | `xcrun -sdk iphoneos/macosx metal`, `metallib` | Apple's **Metal Developer Tools for Windows** (`metal.exe`, `metallib.exe`). `-mios-version-min=X` becomes `-target air64-apple-iosX`. | `win/xcrun.py` |
 | `xcodegen` + `xcodebuild` (C, ObjC, asm, Swift) | **LLVM clang** (`-target arm64-apple-ios26.0 -isysroot iPhoneOS.sdk`), one compile per file, linked by **ld64.lld** | `win/build_app.py` |
-| `Launcher.swift` (SwiftUI) | `win/ios/Launcher.m`: a UIKit port with the same `dm_show_launcher` contract, so no Swift toolchain is needed | `win/ios/Launcher.m` |
+| `Launcher.swift`, `LauncherSettings.swift` (SwiftUI) | `win/ios/Launcher.m`: a UIKit port with the same `dm_show_launcher` contract and model (fixed keys from `DM_ENV_FILE_KEYS` / `DM_ENV_LAUNCH_KEYS`, `DM_SAVED_CHOICES`, `needs` sub-settings, `DM_APP_DM`, rotation, the 120 Hz frame-rate options), so no Swift toolchain is needed. Not ported: users, cloud saves, LAN play, the prewarm-list rows | `win/ios/Launcher.m` |
+| `GameMenu.swift`, `PrewarmUpload.swift` | `win/ios/GameMenu.m` (`dm_game_menu`: screenshot, controller layout, the live settings); `win/ios/PrewarmUpload.m` (the prewarm-list upload is not ported: a no-op) | `win/ios/` |
 | Darwin compiler-rt (`@available`) | `win/ios/compat_rt.c` (`__isPlatformVersionAtLeast` through `_availability_version_check`), used only when LLVM has no `libclang_rt.ios.a` | `win/ios/compat_rt.c` |
 | `actool` asset catalog | loose PNG icons named in `CFBundleIcons`, scaled by Pillow | `win/build_app.py` |
 | `sips`, `plutil` | Pillow, `plistlib` | `win/build_app.py` |
-| `make -n -B dmhost` (source list) | the `dm/host/Makefile` source rules, reproduced. The build stops if the Makefile's `SRC=` / `GFX=` lines change. | `build_app.host_sources()` |
-| `dmsh_xlate` apphost (Mach-O) | `dotnet dmsh_xlate.dll`: the same locked DLLs, so the chain fingerprints still match `dmsh_chain.lock` | `win/pyshim/sitecustomize.py` |
+| `gen_build.py` (`make -n -B dmhost`: source list) | the `dm/host/Makefile` source rules, reproduced: `SRC` / `GFX` and the libvpx, dav1d and opus rules with their header paths and defines. The build stops with a message if those lines change. The host's Metal shader header comes from `host_msl.py` as the Makefile's `host_msl` rule makes it | `build_app.host_sources()`, `host_msl()` |
+| `dmsh_xlate`, `nx_extract` (NativeAOT Mach-O) | `dotnet dmsh_xlate.dll` / `dotnet nx_extract.dll`: upstream's sources built for .NET with the same `XlateSourceSha`, so `--source-sha` matches. `dmsh_chain.lock` keeps upstream's translator hash; only its `spirv-cross` and Metal lines are this PC's (`tool_lock.py --update-lock`) | `win/pyshim/sitecustomize.py` |
 | `which`, `python3`, `ctypes.CDLL(None)` (clonefile) | `shutil.which`, the current Python, an empty library (falls back to plain copies) | `win/pyshim/sitecustomize.py` |
+| `fcntl.flock` (`shader_cache.py`, `tree_tar.py`), `signal.SIGHUP` | `win/pyshim/nxw_fcntl.py` (flock on `LockFileEx`); `SIGHUP` is `SIGBREAK` | `win/pyshim/` |
+| process groups (`proc_group.py`: `killpg`, `select()` on the output pipe) | the process tree from a Toolhelp snapshot, ended with `TerminateProcess` (no graceful SIGTERM on Windows), read by a thread | `win/proc_group_win.py` |
 | Unix modes in the IPA (the executable's x bit) | `pack_ipa.py --exec`: on Windows, folders are packed as 755, the executable as 755, other files as 644 | `dm/ios/tools/pack_ipa.py` |
 | iPhoneOS SDK from Xcode | `win/sdk/extract_xip.py` streams `Xcode_26.xip` (xar, then pbzx, then cpio) and writes only `iPhoneOS.sdk` | `win/sdk/extract_xip.py` |
 
-These steps already run on Windows as they are: `nx_extract` (.NET, LibHac), the NSO rewriter (`patch_nso.py`), shader translation (`dmsh_xlate`), spirv-cross, reflection and tables (`dmsh_build.py`, `c1_guard.py`, `cb_extent.py`), and `pack_ipa.py`.
+These steps already run on Windows as they are: the NSO rewriter (`patch_nso.py`), shader translation (`dmsh_xlate`), spirv-cross, reflection and tables (`dmsh_build.py`, `c1_guard.py`, `cb_extent.py`), and `pack_ipa.py`.
 
 ### LÖVE games without the Mac host
 
@@ -87,6 +92,8 @@ These risks remain until a real game is built and played. Check each one in this
 1. **Shader libraries on the device:** they come from the Windows compiler (`32023.850`; upstream locks Xcode's `32023.921`). They must load and render on iOS 26+ (`newLibraryWithURL`). `own_compilers.py` accepts the different compiler.
 2. **The real game modules:** sections hundreds of MB large, linked by `ld64.lld`, then signed by the sideloading tool.
 3. **Icons without an asset catalog** on iOS 26.
-4. **The launcher port** (`Launcher.m`) must behave like `Launcher.swift`.
+4. **The launcher port** (`Launcher.m`) must behave like `Launcher.swift`, and `GameMenu.m` like `GameMenu.swift`.
+5. **The port's device features on upstream's newer graphics code** (2026-12 merge): BC textures decoded on the CPU for A16 and older GPUs (upstream refuses those devices; here the texture upload, the buffer→texture copy and the device checks let them through), the memory guard's 30 fps cap and the texture memory saver. They compile and link; none has run on a device since the merge.
+6. **Process groups on Windows** (`proc_group_win.py`): a stopped build ends its tools at once (no grace period), and a tool that started processes of its own in another way may be missed.
 
 The `rea` MCP (github.com/morluto/rea) is optional. It helps compare a Windows-built Mach-O with a Mac-built one (load commands, sections, symbols) when a step above fails.

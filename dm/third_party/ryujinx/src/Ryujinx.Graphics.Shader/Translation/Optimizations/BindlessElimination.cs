@@ -9,8 +9,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     class BindlessElimination
     {
         private const int NvnTextureBufferIndex = 2;   // nxnative: as BindlessToArray, see TryTableHandle
+        private const int NvnSlotArrayLength = 32;      // nxnative: the arrays of GenerateBindlessAccess that are not indexed in the pools
+        private const int NvnSeparateSamplerBase = 0x568;   // nxnative: c[2]'s separate sampler table (dmsh_abi.h DMSH_C2_SAMP), 128 slots of 8 bytes; a word there is a sampler handle, never a texture's
+        private const int NvnSeparateSamplerEnd = NvnSeparateSamplerBase + 8 * 128;
 
-        // nxnative: deferSeveral leaves the reads whose handle merges several c[2] handles to a second sweep (see TryTableHandle)
+        // nxnative: deferSeveral leaves the reads whose handle merges several constant buffer handles to a second sweep (see TryTableHandle)
         public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, bool deferSeveral = false)
         {
             // We can turn a bindless into regular access by recognizing the pattern
@@ -50,7 +53,25 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 bool converted = table == TableHandle.Set && TryConvertBindless(block, resourceManager, gpuAccessor, texOp);
                 if (!converted && texOp.Inst == Instruction.ImageAtomic && texOp.Flags.HasFlag(TextureFlags.AtomicMetal))
                 {
-                    throw new NotSupportedException("Metal image atomics require a statically resolved image handle.");
+                    // Dynamic 32-bit atomics use the same descriptor IDs as the other image operations. Preserve the instruction's signed type, if known.
+                    // With a descriptor-sized operation the format comes from the runtime descriptor. A sign-independent operation can use an unsigned view.
+                    // Cyberpunk 2077 loads the handles of 14 engine compute shaders from a table at an address pushed into block 7.
+                    if (texOp.Format == TextureFormat.Unknown)
+                    {
+                        if ((texOp.Flags & TextureFlags.AtomicMask) is TextureFlags.Minimum or TextureFlags.Maximum)
+                        {
+                            throw new NotSupportedException("Metal image min/max requires known descriptor signedness.");
+                        }
+
+                        texOp.Format = TextureFormat.R32Uint;
+                    }
+
+                    if (!GenerateBindlessAccess(block, resourceManager, gpuAccessor, texOp, node))
+                    {
+                        throw new NotSupportedException("Metal image atomics require a statically resolved image handle.");
+                    }
+
+                    continue;
                 }
 
                 if (!converted &&
@@ -64,6 +85,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         : texOp.Type.GlslTextureTypeName;
 
                     gpuAccessor.Log($"Failed to find handle source for bindless access of type \"{typeName}\".");
+
+                    if (Environment.GetEnvironmentVariable("DMSH_BINDLESS_TRACE") != null)   // nxnative: what the handle is made of, for a diagnosis (dmsh_xlate on one job)
+                    {
+                        Console.Error.WriteLine($"bindless {typeName} handle: {Describe(texOp.GetSource(0), 0)}");
+                    }
 
                     for (int destIndex = 0; destIndex < texOp.DestsCount; destIndex++)
                     {
@@ -85,14 +111,38 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // when none does, the path that got there does not use the result, and the last one is taken. The caller converts this operation as usual.
         // Every use of a handle shares one binding, typed by the instructions that read it, so a candidate that other reads use as a texture of another shape (a 2D array
         // where this read is 2D: two of Unreal's global pixel shaders in FINAL FANTASY RESONANCE) would make the read invalid and is left out. Those reads are converted in a
-        // second sweep (deferSeveral), once every other read has registered its texture
+        // second sweep (deferSeveral), once every other read has registered its texture.
+        // A game's own uniform buffer holds other data than handles, so a word of it alone is no handle here, but a texture word ORed with a sampler word of its bank or a constant sampler is one: Unreal
+        // Engine 5.4 on the Switch 2 keeps its handles in c[3] and builds them under a guard (R = c[3][a]; R |= c[3][b]) for a read under a guard Utils.FindLastOperation cannot tie to it: !UP0
+        // and !P0 with UP0 the vote of P0, P4 and P5 with P5 = P4 && !P1, and P6 and a branch over !P6. The phi then also takes the handle's first word and what the register held before.
+        // With the OR unguarded the phi lies on its source, not on the handle.
+        // A handle whose words the shader loads from memory on some path (a Load, or a global load GlobalToStorage served through a helper: IsLoaded) is a real
+        // bindless access, also as a source of the OR, for an access GenerateBindlessAccess indexes the pools for (pooled: any image, or a sampled texture other than a buffer texture): that reads or writes
+        // the resource the handle names whatever its source. Sampled buffer textures keep their candidates for those leaves (their slot arrays take c[2]'s handles only). PRAGMATA's
+        // compute shader 02e1292114121308 reads its texture with (an ID from a material record, through the pool table) | constant sampler 0x104, under the guard that loads the ID; the
+        // register held c[24] + 0x114 (a pushed buffer address's high word) on the other path, and that word alone was taken as the handle: the host had no slot for it and the dispatch ran
+        // without its shader
         private enum TableHandle { None, Set, Deferred }
+
+        // A global load GlobalToStorage served is a copy that keeps the load's storage kind, of its helper's result (or of 0 where it dropped the load): Copy.GlobalMemory(Call)
+        private static bool IsLoaded(Operand leaf) => leaf.AsgOp is Operation op && (op.Inst is Instruction.Load or Instruction.Call || (op.Inst == Instruction.Copy && op.StorageKind != StorageKind.None));
+
+        // NVN embeds c[1] in the shader package. A dynamically indexed literal (such as a BRX jump offset) cannot supply a runtime texture handle.
+        private static bool IsShaderLiteralLoad(Operation load, ResourceManager resourceManager, IGpuAccessor gpuAccessor)
+        {
+            return load.StorageKind == StorageKind.ConstantBuffer &&
+                   gpuAccessor.QueryConstantBuffer1Size() > 0 &&
+                   load.GetSource(0) is { Type: OperandType.Constant } binding &&
+                   resourceManager.TryGetConstantBufferSlot(binding.Value, out int slot) && slot == 1;
+        }
+
+        private static bool IsPooled(TextureOperation texOp) => texOp.Inst.IsImage() || (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;   // as GenerateBindlessAccess
 
         private static TableHandle TryTableHandle(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp, LinkedListNode<INode> node, bool deferSeveral)
         {
             Operand handle = texOp.GetSource(0);
 
-            if (handle.AsgOp is not PhiNode || IsBindlessHandleAllowed(handle))
+            if (handle.AsgOp is not PhiNode and not Operation { Inst: Instruction.BitwiseOr } || IsBindlessHandleAllowed(handle))
             {
                 return TableHandle.None;   // GenerateBindlessAccess takes it, as before (a choice among c[2] words: the dynamic handle arrays of tex_dyn_slots)
             }
@@ -107,22 +157,35 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
                 else if (!texOp.Inst.IsImage() && leaf.AsgOp is Operation orOp && orOp.Inst == Instruction.BitwiseOr)
                 {
-                    foreach (Operand texture in PhiLeaves(orOp.GetSource(0)))
+                    List<Operand> textures = PhiLeaves(orOp.GetSource(0)), samplers = PhiLeaves(orOp.GetSource(1));
+
+                    if (IsPooled(texOp) && (textures.Exists(IsLoaded) || samplers.Exists(IsLoaded)))
                     {
-                        foreach (Operand sampler in PhiLeaves(orOp.GetSource(1)))
+                        return TableHandle.None;   // loaded from memory on some path (above)
+                    }
+
+                    foreach (Operand texture in textures)
+                    {
+                        foreach (Operand sampler in samplers)
                         {
-                            if (IsTableWord(texture) && (IsTableWord(sampler) || (sampler.Type == OperandType.Constant && (sampler.Value & 0xfffff) == 0)))
+                            (Operand t, Operand sm) = IsSamplerWord(texture) && !IsSamplerWord(sampler) ? (sampler, texture) : (texture, sampler);   // either order, as TryConvertBindless
+
+                            if (t.Type == OperandType.ConstantBuffer && !IsSamplerWord(t) && (IsSameBankWord(sm, t) || (sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0)))
                             {
-                                AddCandidate(found, texture, sampler);
+                                AddCandidate(found, t, sm);
                             }
                         }
                     }
                 }
-                else if (leaf.AsgOp is Operation load && load.Inst == Instruction.Load)
+                else if (IsPooled(texOp) ? IsLoaded(leaf) :
+                    leaf.AsgOp is Operation { Inst: Instruction.Load } load && !IsShaderLiteralLoad(load, resourceManager, gpuAccessor))
                 {
                     return TableHandle.None;   // a handle loaded from memory or an input is a real bindless access (GenerateBindlessAccess)
                 }
             }
+
+            // A word alone that an ORed candidate also takes is that handle on its way (R = word; R |= other word), not a handle of its own
+            found = found.FindAll(candidate => candidate.Sampler != null || !found.Exists(other => other.Sampler != null && (other.Texture.Value == candidate.Texture.Value || other.Sampler.Value == candidate.Texture.Value && other.Sampler.Type == OperandType.ConstantBuffer)));
 
             if (found.Count > 1)
             {
@@ -136,7 +199,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return TableHandle.Deferred;
                 }
 
-                found = found.FindAll(candidate => resourceManager.GetTextureTypes(NvnTextureBufferIndex, candidate.Texture.GetCbufOffset(), texOp.Inst.IsImage())
+                found = found.FindAll(candidate => resourceManager.GetTextureTypes(candidate.Texture.GetCbufSlot(), candidate.Texture.GetCbufOffset(), texOp.Inst.IsImage())
                     .TrueForAll(type => SameShape(type, texOp.Type)));
             }
 
@@ -201,8 +264,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             gpuAccessor.Log(found.Count == 1
-                ? "Bindless handle taken from the one c[2] handle among its phi inputs."
-                : $"Bindless handle chosen at run time among {found.Count} c[2] handles of its phi inputs.");
+                ? "Bindless handle taken from the one constant buffer handle among its phi inputs."
+                : $"Bindless handle chosen at run time among {found.Count} constant buffer handles of its phi inputs.");
+
+            if (Environment.GetEnvironmentVariable("DMSH_BINDLESS_TRACE") != null)   // nxnative: what the handle was made of, for a diagnosis (dmsh_xlate on one job)
+            {
+                Console.Error.WriteLine($"bindless handle from {found.Count} phi candidate(s): {Describe(handle, 0)}");
+            }
 
             return TableHandle.Set;
         }
@@ -235,9 +303,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return combined;
         }
 
-        private static bool IsTableWord(Operand operand)
+        private static bool IsTableWord(Operand operand)   // a c[2] word that can name a texture (not one of the separate sampler table: a sampler word alone, on a path the read does not take, is no candidate)
         {
-            return operand.Type == OperandType.ConstantBuffer && operand.GetCbufSlot() == NvnTextureBufferIndex;
+            return operand.Type == OperandType.ConstantBuffer && operand.GetCbufSlot() == NvnTextureBufferIndex && !IsSamplerWord(operand);
+        }
+
+        private static bool IsSamplerWord(Operand operand)
+        {
+            if (operand.Type != OperandType.ConstantBuffer || operand.GetCbufSlot() != NvnTextureBufferIndex) return false;
+            int offset = operand.GetCbufOffset() * 4;
+            return offset >= NvnSeparateSamplerBase && offset < NvnSeparateSamplerEnd;
+        }
+
+        private static bool IsSameBankWord(Operand operand, Operand word)
+        {
+            return operand.Type == OperandType.ConstantBuffer && operand.GetCbufSlot() == word.GetCbufSlot();
         }
 
         private static void AddCandidate(List<(Operand Texture, Operand Sampler)> found, Operand texture, Operand sampler)
@@ -251,6 +331,34 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             found.Add((texture, sampler));
+        }
+
+        // nxnative: an operand as text for DMSH_BINDLESS_TRACE: constant buffer words, constants, and operations with their sources, four levels deep
+        private static string Describe(Operand o, int depth)
+        {
+            if (o == null) return "null";
+            switch (o.Type)
+            {
+                case OperandType.ConstantBuffer: return $"c[{o.GetCbufSlot()}][0x{o.GetCbufOffset() * 4:x}]";
+                case OperandType.Constant: return $"0x{o.Value:x}";
+                case OperandType.Undefined: return "undefined";
+                case OperandType.Register: return $"r{o.Value}";
+            }
+            if (depth > 4) return "...";
+            if (o.AsgOp is PhiNode phi)
+            {
+                List<string> parts = new();
+                for (int i = 0; i < phi.SourcesCount; i++) parts.Add(Describe(phi.GetSource(i), depth + 1));
+                return "phi(" + string.Join(", ", parts) + ")";
+            }
+            if (o.AsgOp is Operation op)
+            {
+                List<string> parts = new();
+                for (int i = 0; i < op.SourcesCount; i++) parts.Add(Describe(op.GetSource(i), depth + 1));
+                string kind = op.StorageKind != StorageKind.None ? "." + op.StorageKind : "";
+                return $"{op.Inst}{kind}(" + string.Join(", ", parts) + ")";
+            }
+            return o.Type.ToString();
         }
 
         // The values a phi can take, through the phis it merges (each visited once).
@@ -300,9 +408,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Operand bindlessHandle = texOp.GetSource(0);
 
-            if (!IsBindlessHandleAllowed(bindlessHandle))
+            // nxnative: a sampled texture other than a buffer texture indexes the game's whole texture and sampler pools (dmsh_reflect.py pool_arrays, nvn_mtl.m pool_gpu), and any
+            // non-atomic image (2D, 3D, array, cube, 1D or buffer image, whether its handle comes from c2, a uniform buffer, memory or arithmetic) indexes the image pool by ID
+            // (nvn_mtl.m img_pool_gpu). Only sampled buffer textures keep arrays of NvnSlotArrayLength, which the replay binds slot by slot (tex_dyn_slots)
+            bool pooled = IsPooled(texOp);
+
+            // nxnative: a pooled access takes its handle from any source. Its texture / image ID indexes the pool as the GPU's does, so where the handle comes from does not matter;
+            // a handle the shader computes (RE Engine: a heap index from game memory or a uniform buffer, clamped to its range and ORed with a sampler ID) or loads from memory
+            // (The Duskbloods' GXFogVolume_* fog volume) was deleted or clamped to 31 before. Sampled buffer-texture slot arrays keep Ryujinx's limit: the replay binds them only for c2's tables
+            if (!pooled && !IsBindlessHandleAllowed(bindlessHandle))
             {
                 return false;
+            }
+
+            if (pooled && gpuAccessor.QueryTextureArrayLengthFromPool() > NvnSlotArrayLength &&
+                texOp.Inst is Instruction.TextureQuerySize or Instruction.TextureQuerySamples)
+            {
+                LowerPoolQuery(block, resourceManager, texOp, node, bindlessHandle);
+                return true;
             }
 
             Operand textureHandle = OperandHelper.Local();
@@ -312,7 +435,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             block.Operations.AddBefore(node, new Operation(Instruction.BitwiseAnd, textureHandle, bindlessHandle, OperandHelper.Const(0xfffff)));
             block.Operations.AddBefore(node, new Operation(Instruction.ShiftRightU32, samplerHandle, bindlessHandle, OperandHelper.Const(20)));
 
-            int texturePoolLength = Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool());
+            int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool()) : NvnSlotArrayLength;
 
             block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, textureIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
 
@@ -320,13 +443,17 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             bool hasSampler = !texOp.Inst.IsImage();
 
+            // A pooled wrapped 1D fetch can name a native buffer or a 1D texture.
+            // Keep its binding separate so Metal can select by the live descriptor.
+            int poolHandle = TextureHandle.PackOffsets(
+                pooled && texOp.Flags.HasFlag(TextureFlags.RowWrap) ? 1 : 0, 0, TextureHandleType.Direct);
             SetBindingPair textureSetAndBinding = resourceManager.GetTextureOrImageBinding(
                 texOp.Inst,
                 texOp.Type,
                 texOp.Format,
                 texOp.Flags & ~TextureFlags.Bindless,
                 0,
-                TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct),
+                poolHandle,
                 texturePoolLength,
                 hasSampler);
 
@@ -334,7 +461,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 Operand samplerIndex = OperandHelper.Local();
 
-                int samplerPoolLength = Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QuerySamplerArrayLengthFromPool());
+                int samplerPoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QuerySamplerArrayLengthFromPool()) : NvnSlotArrayLength;
 
                 block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, samplerIndex, samplerHandle, OperandHelper.Const(samplerPoolLength - 1)));
 
@@ -357,6 +484,63 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             return true;
+        }
+
+        // TXQ gets the shape from the descriptor. A handle loaded at run time can name any texture target.
+        // The host's view metadata (DMSH_TEX_QUERY_* in dmsh_abi.h) has one zero row after the last ID.
+        private static void LowerPoolQuery(
+            BasicBlock block,
+            ResourceManager resourceManager,
+            TextureOperation query,
+            LinkedListNode<INode> node,
+            Operand handle)
+        {
+            Operand Const(int value) => OperandHelper.Const(value);
+            Operand binding = Const(resourceManager.GetTextureQueryBinding());
+
+            Operand Emit(Instruction inst, params Operand[] args)
+            {
+                Operand dest = OperandHelper.Local();
+                block.Operations.AddBefore(node, new Operation(inst, dest, args));
+                return dest;
+            }
+
+            Operand Read(Operand word)
+            {
+                Operand dest = OperandHelper.Local();
+                block.Operations.AddBefore(node, new Operation(Instruction.Load, StorageKind.StorageBuffer, dest, binding, Const(0), word));
+                return dest;
+            }
+
+            Operand id = Emit(Instruction.BitwiseAnd, handle, Const(0xfffff));
+            Operand index = Emit(Instruction.MinimumU32, id, Read(Const(0)));
+            Operand row = Emit(Instruction.Multiply, index, Const(6));
+            Operand At(int field) => Read(Emit(Instruction.Add, row, Const(1 + field)));
+
+            Operand result;
+            if (query.Inst == Instruction.TextureQuerySamples)
+            {
+                result = At(4);
+            }
+            else if (query.Index == 3)
+            {
+                result = At(3);
+            }
+            else
+            {
+                Operand lod = query.GetSource(1);
+                Operand dimension = At(query.Index);
+                Operand mipped = Emit(Instruction.BitwiseAnd, At(5), Const(1 << query.Index));
+                Operand shift = Emit(Instruction.ConditionalSelect, Emit(Instruction.CompareNotEqual, mipped, Const(0)),
+                    Emit(Instruction.MinimumU32, lod, Const(31)), Const(0));
+                Operand size = Emit(Instruction.MaximumU32, Emit(Instruction.ShiftRightU32, dimension, shift), Const(1));
+                Operand valid = Emit(Instruction.CompareLessU32, lod, At(3));
+                result = Emit(Instruction.ConditionalSelect, valid, size, Const(0));
+            }
+
+            Operand dest = query.Dest;
+            block.Operations.AddBefore(node, new Operation(Instruction.Copy, dest, result));
+            Utils.DeleteNode(node, query);
         }
 
         private static bool IsBindlessHandleAllowed(Operand bindlessHandle)
@@ -403,6 +587,26 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
+        // nxnative: a fixed word loaded through compute's c0 uniform-address table is the same handle word as c[3 + slot][offset]. Resolve only its binding provenance here;
+        // ordinary storage reads and dynamically indexed words keep their existing paths, and the original load is not rewritten for any other use.
+        private static Operand UniformHandleWord(Operand source, ResourceManager resourceManager)
+        {
+            if (source.AsgOp is not Operation { Inst: Instruction.Load, StorageKind: StorageKind.StorageBuffer, SourcesCount: 3 } load ||
+                load.GetSource(0).Type != OperandType.Constant || load.GetSource(1).Type != OperandType.Constant || load.GetSource(1).Value != 0 ||
+                !resourceManager.TryGetComputeUniformSlot(load.GetSource(0).Value, out int slot) || slot >= Constants.NxUniformSlots) return source;
+
+            Operand offset = load.GetSource(2);
+            // GlobalToStorage emits a byte offset >> 2 before the next constant-folding sweep.
+            if (offset.AsgOp is Operation { Inst: Instruction.ShiftRightU32 } shift &&
+                shift.GetSource(0).Type == OperandType.Constant && shift.GetSource(1).Type == OperandType.Constant && shift.GetSource(1).Value == 2)
+            {
+                offset = OperandHelper.Const((int)((uint)shift.GetSource(0).Value >> 2));
+            }
+
+            return offset.Type == OperandType.Constant && (uint)offset.Value < Constants.ConstantBufferSize / 4
+                ? OperandHelper.Cbuf(Constants.NxFirstUniformSlot + slot, offset.Value) : source;
+        }
+
         private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
         {
             if (texOp.Inst == Instruction.TextureSample || texOp.Inst.IsTextureQuery())
@@ -416,7 +620,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     bindlessHandle = shuffleOp.GetSource(0);
                 }
 
-                bindlessHandle = Utils.FindLastOperation(bindlessHandle, block);
+                bindlessHandle = UniformHandleWord(Utils.FindLastOperation(bindlessHandle, block), resourceManager);
 
                 // Some instructions do not encode an accurate sampler type:
                 // - Most instructions uses the same type for 1D and Buffer.
@@ -452,14 +656,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return false;
                 }
 
-                Operand src0 = Utils.FindLastOperation(handleCombineOp.GetSource(0), block);
-                Operand src1 = Utils.FindLastOperation(handleCombineOp.GetSource(1), block);
+                Operand src0 = UniformHandleWord(Utils.FindLastOperation(handleCombineOp.GetSource(0), block), resourceManager);
+                Operand src1 = UniformHandleWord(Utils.FindLastOperation(handleCombineOp.GetSource(1), block), resourceManager);
 
                 // For cases where we have a constant, ensure that the constant is always
                 // the second operand.
                 // Since this is a commutative operation, both are fine,
                 // and having a "canonical" representation simplifies some checks below.
                 if (src0.Type == OperandType.Constant && src1.Type != OperandType.Constant)
+                {
+                    (src0, src1) = (src1, src0);
+                }
+
+                // nxnative: the compiler ORs the two words in either order (Star Fox: the sampler word first in 62 pixel shaders, which named the sampler's word as the texture,
+                // a binding with no slot). A word in c[2]'s separate sampler table is the sampler, the other the texture
+                if (IsSamplerWord(src0) && !IsSamplerWord(src1))
                 {
                     (src0, src1) = (src1, src0);
                 }
@@ -485,14 +696,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         src0AsgOp.Inst == Instruction.BitwiseAnd &&
                         src1AsgOp.Inst == Instruction.BitwiseAnd)
                     {
-                        src0 = GetSourceForMaskedHandle(src0AsgOp, 0xFFFFF);
-                        src1 = GetSourceForMaskedHandle(src1AsgOp, 0xFFF00000);
+                        src0 = GetSourceForMaskedHandle(src0AsgOp, 0xFFFFF, resourceManager);
+                        src1 = GetSourceForMaskedHandle(src1AsgOp, 0xFFF00000, resourceManager);
 
                         // The OR operation is commutative, so we can also try to swap the operands to get a match.
                         if (src0 == null || src1 == null)
                         {
-                            src0 = GetSourceForMaskedHandle(src1AsgOp, 0xFFFFF);
-                            src1 = GetSourceForMaskedHandle(src0AsgOp, 0xFFF00000);
+                            src0 = GetSourceForMaskedHandle(src1AsgOp, 0xFFFFF, resourceManager);
+                            src1 = GetSourceForMaskedHandle(src0AsgOp, 0xFFF00000, resourceManager);
                         }
 
                         if (src0 == null || src1 == null)
@@ -526,6 +737,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 {
                     handleType = TextureHandleType.SeparateConstantSamplerHandle;
                 }
+
+                src0 = UniformHandleWord(src0, resourceManager);
+                src1 = UniformHandleWord(src1, resourceManager);
 
                 if (src0.Type != OperandType.ConstantBuffer)
                 {
@@ -561,7 +775,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
             else if (texOp.Inst.IsImage())
             {
-                Operand src0 = Utils.FindLastOperation(texOp.GetSource(0), block);
+                Operand src0 = UniformHandleWord(Utils.FindLastOperation(texOp.GetSource(0), block), resourceManager);
 
                 if (src0.Type == OperandType.ConstantBuffer)
                 {
@@ -689,12 +903,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return x.Type == y.Type && x.Value == y.Value && x.Type == OperandType.Constant;
         }
 
-        private static Operand GetSourceForMaskedHandle(Operation asgOp, uint mask)
+        private static Operand GetSourceForMaskedHandle(Operation asgOp, uint mask, ResourceManager resourceManager)
         {
             // Assume it was already checked that the operation is bitwise AND.
 
-            Operand src0 = asgOp.GetSource(0);
-            Operand src1 = asgOp.GetSource(1);
+            Operand src0 = UniformHandleWord(asgOp.GetSource(0), resourceManager);
+            Operand src1 = UniformHandleWord(asgOp.GetSource(1), resourceManager);
 
             if (src0.Type == OperandType.ConstantBuffer && src1.Type == OperandType.ConstantBuffer)
             {

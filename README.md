@@ -408,8 +408,10 @@ The same driver, `win/build_ipa_windows.py`, also runs on Linux. There it calls 
 - **Derived profiles** get a RomFS marker that their version has (Balatro v0 lacks 1.1.3's marker file).
 - **`pack_ipa.py --exec`** sets the executable's mode when packing on Windows.
 - **`.gitattributes`** keeps every file byte-identical to upstream on Windows, and the shim writes every pipeline text file with LF line ends, as on a Mac. With CRLF, the host refused the shader libraries' stamp.
-- **BC textures on GPUs without BC** (A16 and older) are decoded on the CPU ([`dm/gfx/tex/bc_soft.c`](dm/gfx/tex/bc_soft.c); `DM_BC_SOFT=1` forces it, `=0` turns it off).
+- **BC textures on GPUs without BC** (A16 and older) are decoded on the CPU ([`dm/gfx/tex/bc_soft.c`](dm/gfx/tex/bc_soft.c); `DM_BC_SOFT=1` forces it, `=0` turns it off). Upstream refuses these devices at start; here they start.
+- **Memory guard and texture memory saver** (iOS): under 600 MB left before iOS's limit the game is held at 30 fps, under 300 MB caches are flushed too (`DM_MEM_GUARD=0` turns it off); the frame-rate counter shows `GUARD 30` meanwhile. `DM_NVN_TEX_DISCARD` returns the game's copy of uploaded textures to the system. On 6 GB devices the device's own prewarm list is not prewarmed (`DM_PSO_USER_WARM`).
 - **Address-region cuts for unregistered `sdk` builds** are found from the code ([`win/sdk_auto_cuts.py`](win/sdk_auto_cuts.py)).
+- **No Swift:** the launcher, the in-game menu and the prewarm upload are Objective-C stand-ins in [`win/ios/`](win/ios/). Upstream's users, cloud saves, LAN play and the prewarm-list upload are not in this app.
 
 ## Repository layout
 
@@ -420,8 +422,9 @@ The same driver, `win/build_ipa_windows.py`, also runs on Linux. There it calls 
 | `win/build_ipa_windows.py` | the Windows driver around upstream's NSP script |
 | `win/build_app.py` | the app build that replaces `build_ipa.sh` / Xcode |
 | `win/xcrun.py`, `win/toolchain.py` | the `xcrun` stand-in and the tool locator |
-| `win/pyshim/sitecustomize.py` | the subprocess shim loaded by every pipeline Python |
-| `win/ios/Launcher.m`, `win/ios/compat_rt.c` | the UIKit launcher and the `@available` runtime |
+| `win/pyshim/sitecustomize.py`, `win/pyshim/nxw_fcntl.py` | the subprocess shim loaded by every pipeline Python; `fcntl.flock` for Windows |
+| `win/proc_group_win.py` | upstream's process groups (`dm/tools/proc_group.py`) on Windows |
+| `win/ios/Launcher.m`, `GameMenu.m`, `PrewarmUpload.m`, `compat_rt.c` | the UIKit launcher, the in-game menu and the prewarm-upload stub (for the Swift sources), and the `@available` runtime |
 | `win/love_shaders.py` | LÖVE run-time shaders, offline |
 | `win/sdk_auto_cuts.py` | address-region cuts for unregistered `sdk` builds |
 | `win/sdk/extract_xip.py` | iPhoneOS SDK from `Xcode.xip` |
@@ -446,7 +449,7 @@ python win\tests\test_win.py
 python win\compile_check.py
 ```
 
-`win/build_app.py` checks `dm/host/Makefile`'s source rules and stops with a clear message when upstream changes them. The functions the driver wraps can also change their arguments upstream; after a merge, check them against `scripts/build_ipa_from_nsp.py` before the first build. When a merge brings a new translator build, keep upstream's DLL lines in `dm/gfx/tools/dmsh_chain.lock` and this port's spirv-cross and Metal lines, then run `dmsh_chain.py --header`.
+`win/build_app.py` checks `dm/host/Makefile`'s source rules and stops with a clear message when upstream changes them; it also names any new Swift source in `dm/ios/Sources` that has no stand-in in `win/ios`. The functions the driver wraps can also change their arguments upstream; after a merge, check them against `scripts/build_ipa_from_nsp.py` before the first build (`python win\build_ipa_windows.py --help` at least loads it). When a merge brings a new translator or `nx_extract`, rebuild them for .NET from upstream's sources with the same `XlateSourceSha` (`dotnet publish ... -p:PublishAot=false -p:UseAppHost=false -o dm\gfx\tools\dmsh_xlate_bin`, likewise `dm\tools\nx_extract_bin`), then `tool_lock.py --update-lock` (upstream's translator line stays; spirv-cross and Metal become this PC's) and `dmsh_chain.py --header`.
 
 ## Credits and license
 

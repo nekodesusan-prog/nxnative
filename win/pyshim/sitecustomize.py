@@ -2,12 +2,13 @@
 # (patch_nso.py workers, dmsh_build.py through own_compilers.py, settings.py, ...). It leaves the upstream sources untouched and rewrites, at the subprocess boundary only,
 # the commands that name macOS tools:
 #   xcrun ...                          → python win/xcrun.py ...            (Metal Developer Tools for Windows, LLVM)
-#   .../dmsh_xlate_bin/dmsh_xlate ...  → dotnet .../dmsh_xlate.dll ...      (the committed apphost is a Mach-O; the DLLs are the locked translator build)
+#   .../dmsh_xlate_bin/dmsh_xlate ...  → dotnet .../dmsh_xlate.dll ...      (the committed executable is a Mach-O; the DLLs are the same sources built for .NET, win/README.md)
+#   .../nx_extract_bin/nx_extract ...  → dotnet .../nx_extract.dll ...      (likewise for the NSP extractor)
 #   which <tool>                       → shutil.which                       (dmsh_chain.py fingerprints spirv-cross through `which`)
 #   bash .../dm/ios/tools/build_ipa.sh → python win/build_app.py            (the Xcode build, replaced by the LLVM build)
 #   python3 ...                        → this Python
 # It also makes ctypes.CDLL(None) (macOS's "the process itself", used to look up clonefile) return an empty library instead of raising, so the
-# modules that probe for APFS clones import and fall back to plain copies.
+# modules that probe for APFS clones import and fall back to plain copies, and (Windows) provides fcntl.flock on LockFileEx (nxw_fcntl.py).
 import os, sys
 # On Linux the driver sets NXW_LINUX: the same mappings hold there (no xcrun, no Xcode, a Mach-O translator apphost), with the Metal tools run under Wine (toolchain.cmd)
 if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_SHIM_OFF'):
@@ -41,6 +42,32 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
                     raise
                 _time.sleep(0.05 * (i + 1))
     os.replace = _win_replace
+
+    if os.name == 'nt':
+        # POSIX signal names upstream's scripts use (build_ipa_from_nsp.py STOPS, dm/tools/proc_group.py): SIGHUP as the console's close / break signal, the others as numbers
+        # for win/proc_group_win.py (SIGKILL ends a process tree, SIGSTOP / SIGCONT suspend and resume it)
+        import signal as _sig
+        for _n, _v in (('SIGHUP', _sig.SIGBREAK), ('SIGKILL', 9), ('SIGSTOP', 19), ('SIGCONT', 18)):
+            if not hasattr(_sig, _n): setattr(_sig, _n, _v)
+    if os.name == 'nt' and 'fcntl' not in sys.modules:
+        # fcntl.flock (shader_cache.py, tree_tar.py, regress.py ...): Windows has no fcntl; nxw_fcntl.py does flock on LockFileEx
+        sys.path.insert(0, str(Path(__file__).resolve().parent)); import nxw_fcntl; sys.path.pop(0)
+        sys.modules['fcntl'] = nxw_fcntl
+        # os.open of a folder, read only (tree_tar.py takes its lock on the parent folder): POSIX allows it, Windows' C runtime refuses; a handle opened with
+        # FILE_FLAG_BACKUP_SEMANTICS becomes the descriptor. LockFileEx refuses a folder's handle, which tree_tar takes as a drive without flock (no lock, as before it)
+        _os_open = os.open
+        def _open_dir(path, flags, mode=0o777, *, dir_fd=None):
+            try: return _os_open(path, flags, mode, dir_fd=dir_fd) if dir_fd is not None else _os_open(path, flags, mode)
+            except PermissionError:
+                if dir_fd is not None or flags & (os.O_WRONLY | os.O_RDWR) or not os.path.isdir(path): raise
+                import msvcrt
+                k = ctypes.WinDLL('kernel32', use_last_error=True)
+                k.CreateFileW.restype = ctypes.c_void_p
+                k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+                h = k.CreateFileW(os.fspath(path), 0x80000000, 7, None, 3, 0x02000000, None)   # GENERIC_READ, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS
+                if h in (None, ctypes.c_void_p(-1).value): raise
+                return msvcrt.open_osfhandle(h, os.O_RDONLY)
+        os.open = _open_dir
 
     class _NoLib:
         def __getattr__(self, name): raise AttributeError(f'{name} (no process-wide C library on Windows)')
@@ -96,6 +123,7 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
         if base in ('xcrun', 'xcrun.exe'): return _xcrun_direct(args[1:]) or [sys.executable, _XCRUN] + args[1:]
         if base == 'nxw_oodle_host': return [sys.executable, str(_WIN / 'oodle_emu.py')] + args[1:]   # the Mac host's decoder tool mode, emulated
         if base == 'dmsh_xlate' and '/dmsh_xlate_bin/' in head: return [shutil.which('dotnet') or 'dotnet', args[0] + '.dll'] + args[1:]
+        if base == 'nx_extract' and '/nx_extract_bin/' in head: return [shutil.which('dotnet') or 'dotnet', args[0] + '.dll'] + args[1:]   # the committed nx_extract is a Mach-O too
         if base in ('python3', 'python3.exe'): return [sys.executable] + args[1:]
         if base in ('bash', 'bash.exe') and len(args) > 1 and args[1].replace('\\', '/').endswith('dm/ios/tools/build_ipa.sh'): return [sys.executable, _BUILD_APP] + args[2:]
         if base == 'which' and len(args) == 2: return [sys.executable, '-c', 'import shutil,sys; p=shutil.which(sys.argv[1]); print(p or ""); sys.exit(0 if p else 1)', args[1]]

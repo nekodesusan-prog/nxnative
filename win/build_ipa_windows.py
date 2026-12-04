@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # NSP → IPA on Windows: runs the upstream pipeline (scripts/build_ipa_from_nsp.py) unchanged, with its macOS-only steps replaced:
 #   check_prereqs        → the Windows toolchain (win/doctor.py)
-#   build_nx_extract     → the same dotnet build, which on Windows writes nx_extract.exe
+#   nx_extract (Mach-O)  → dotnet nx_extract.dll, the same sources built for .NET (the shim)
 #   can_clone            → False (no APFS clones; nx_extract writes plain copies)
 #   toolchain()          → the Windows Metal compiler's and spirv-cross's versions (shader cache keys)
 #   build_ipa.sh         → win/build_app.py (through win/pyshim/sitecustomize.py, which also maps xcrun / dmsh_xlate / which)
@@ -54,6 +54,7 @@ def main():
     spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
     up = importlib.util.module_from_spec(spec); sys.modules['build_ipa_from_nsp'] = up; spec.loader.exec_module(up)
     BuildError = up.BuildError
+    if tc.WINDOWS: import proc_group_win; proc_group_win.install(up.proc_group)   # process groups and select() on pipes, which Windows lacks (win/proc_group_win.py)
 
     extra = [str(p) for p in (tc.llvm_bin(),) if p] + [str(tc.tool_on_path(t).parent) for t in ('spirv-cross', 'zstd', 'glslangValidator') if tc.tool_on_path(t)]
     up.TOOL_PATHS = extra + ([str(Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'dotnet')] if tc.WINDOWS else up.TOOL_PATHS)   # upstream's list has ~/.dotnet
@@ -69,15 +70,9 @@ def main():
         if not xlate.parent.is_dir(): raise BuildError(f'the shader translator is missing from the repository: {xlate}')
     up.check_prereqs = check_prereqs
 
-    def build_nx_extract(repo, work, logs, env):
-        import tempfile, shutil
-        nx = work / 'tools/nx_extract/nx_extract'
-        with tempfile.TemporaryDirectory(prefix='nx_extract_') as t:
-            up.run(['dotnet', 'build', repo / 'dm/tools/nx_extract', '-c', 'Release', '-o', t, '-v', 'quiet', '-nologo'], logs / 'nx_extract_build.log', env=env)
-            if not (Path(t) / 'nx_extract.exe').exists(): raise BuildError(f'nx_extract built without an executable (see {logs / "nx_extract_build.log"})')
-            up.rmtree(nx.parent); shutil.copytree(t, nx.parent)
-        return nx   # Windows starts nx_extract.exe for this path
-    if tc.WINDOWS: up.build_nx_extract = build_nx_extract   # on Linux dotnet writes nx_extract, as upstream expects
+    # nx_extract: upstream runs the committed dm/tools/nx_extract_bin/nx_extract (a Mach-O); the shim starts the .NET build beside it (nx_extract.dll) instead
+    nxdll = REPO / 'dm/tools/nx_extract_bin/nx_extract.dll'
+    if not nxdll.exists(): sys.exit(f'{nxdll} is missing: build it with  dotnet publish dm/tools/nx_extract/nx_extract.csproj -c Release -p:PublishAot=false -p:UseAppHost=false -o dm/tools/nx_extract_bin  (win/README.md)')
 
     # address-region cuts for an sdk build sdk_patches.py does not register (win/sdk_auto_cuts.py), for a game with virtual address memory: written beside the rewrite, read by the
     # shim when patch_nso.py imports sdk_patches, and part of the rewrite's cache key (patch_files)
@@ -179,7 +174,7 @@ def main():
         return type(g)(g.dir)
     up.heap_check = heap_estimate
 
-    def region_skip(repo, d, patched, work, env, logs, g):
+    def region_skip(repo, d, patched, work, env, logs, g, mac_only=False):
         """The address region check without the Mac host. Upstream boots the game to report where its address regions reach against the profile's alias region: a report,
         it changes no key. Skipped here, and the profile stamped as upstream's check stamps it, so later builds do not ask again"""
         up.PROG.stage('address regions (no Mac host)')
@@ -267,7 +262,7 @@ def main():
     up.derive_profile = derive_profile
 
     import love_shaders
-    def capture_shaders(repo, d, patched, work, env, logs, g, api):
+    def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=None):   # msl / aoc: upstream's Mac-run options, unused here
         """GL capture of a LÖVE game without the Mac host: win/love_shaders.py assembles the GLSL offline from the Lua LÖVE embeds in main (the same text the game hands to glShaderSource)"""
         if api != 'gl': return device_capture(api, d, patched, work, env, g, up.capture_wanted(g, api), lambda c: up.capture_done(c, api))
         out, part = d / 'gl_capture', d / 'gl_capture.partial'

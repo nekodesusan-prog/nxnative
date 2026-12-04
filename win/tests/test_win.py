@@ -43,15 +43,40 @@ class Shim(unittest.TestCase):
         self.assertIn("dmsh_xlate.dll', '--source-sha']", r.stderr)
         self.assertIn("build_app.py', 'out.ipa']", r.stderr)
 
+    @unittest.skipUnless(os.name == 'nt', 'the shim is active on Windows only')
+    def test_flock(self):
+        """fcntl.flock on Windows (nxw_fcntl.py): shared locks coexist, an exclusive one is refused while another handle or process holds one, the file stays writable"""
+        with tempfile.TemporaryDirectory() as d:
+            r = self.run_mapped('import fcntl, os, subprocess, sys\n'
+                                f'p = {os.path.join(d, "x.lock")!r}; a = open(p, "a"); b = open(p, "a")\n'
+                                'fcntl.flock(a, fcntl.LOCK_SH); fcntl.flock(b, fcntl.LOCK_SH)\n'
+                                'try: fcntl.flock(b, fcntl.LOCK_EX | fcntl.LOCK_NB); print("ex granted")\nexcept BlockingIOError: print("ex refused")\n'
+                                'fcntl.flock(a, fcntl.LOCK_UN); fcntl.flock(b, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+                                'c = "import fcntl,sys; f=open(sys.argv[1],\'a\')\\ntry: fcntl.flock(f, fcntl.LOCK_SH|fcntl.LOCK_NB); print(\'got\')\\nexcept BlockingIOError: print(\'busy\')"\n'
+                                'print("other", subprocess.run([sys.executable, "-c", c, p], capture_output=True, text=True).stdout.strip())\n'
+                                'a.write("x"); a.flush(); print("written", open(p).read()); a.close(); b.close()\n'
+                                'fd = os.open(os.path.dirname(p), os.O_RDONLY); os.close(fd); print("dir open ok")\n')
+            self.assertEqual(r.stdout.split(), ['ex', 'refused', 'other', 'busy', 'written', 'x', 'dir', 'open', 'ok'], r.stderr)
+
 
 class HostSources(unittest.TestCase):
     def test_matches_makefile(self):
-        files, incs = build_app.host_sources(Path('gen/x'))
+        files, incs, defs = build_app.host_sources(Path('gen/x'), Path('gen/msl-iphoneos'))
         names = {f.name for f in files}
         self.assertIn('main.c', names); self.assertIn('entry.S', names); self.assertNotIn('front_mac.m', names)
         self.assertTrue(any(f.parent.name == 'nvn' for f in files)); self.assertTrue(any('libvpx' in str(f) for f in files))
+        self.assertTrue(any('dav1d' in str(f) for f in files)); self.assertTrue(any('opus' in str(f) for f in files))
+        self.assertFalse(any(f.name.endswith('_tmpl.c') and f.parent.name == 'src' for f in files))   # dav1d's templates are included, not compiled
         self.assertTrue(all(f.exists() for f in files))
+        self.assertEqual(len(set(files)), len(files), 'a source listed twice')   # by path: same-named files in different folders are fine (gen_build.py flattens their paths)
         self.assertEqual(incs[0], (REPO / 'dm/gfx/nvn/include').resolve())
+        self.assertIn((REPO / 'dm/third_party/dav1d').resolve(), incs)   # its config/tmpl files include "src/..._tmpl.c"
+        self.assertTrue(all(d.startswith('-D') for d in defs))
+
+    def test_app_sources_cover_swift(self):
+        names = {f.name for f in build_app.app_sources()}
+        for n in build_app.SWIFT_STANDINS + build_app.WIN_IOS_EXTRA: self.assertIn(n, names)
+        self.assertTrue(all(f.exists() for f in build_app.app_sources()))
 
 
 class Plist(unittest.TestCase):

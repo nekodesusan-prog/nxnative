@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include "nvn_obj.h"
 
 #define CAP_MAGIC "NVNCAP\0\0"
@@ -21,9 +22,10 @@ enum {
     CAP_HEAD = CAP_TAG('H', 'E', 'A', 'D'),   // text: key \t value lines (chain, commit, title, build, frame, DM_* settings, format)
     CAP_LAYT = CAP_TAG('L', 'A', 'Y', 'T'),   // text: the record layout fingerprint (cap_layout); a replayer built against another nvn_obj.h refuses the capture
     CAP_STAT = CAP_TAG('S', 'T', 'A', 'T'),   // text: replay-layer state set outside records (texture pool size, origin, depth mode)
-    CAP_REGN = CAP_TAG('R', 'E', 'G', 'N'),   // one memory region: cap_regn + its bytes
+    CAP_REGN = CAP_TAG('R', 'E', 'G', 'N'),   // one memory region: cap_regn + its bytes, or header-only (raw == sizeof(cap_regn)) for a zero-backed sparse region filled by CAP_RSPA
+    CAP_RSPA = CAP_TAG('R', 'S', 'P', 'A'),   // initial non-zero spans of a sparse CAP_REGN: cap_span + bytes, repeated (bounded per chunk)
     CAP_PADD = CAP_TAG('P', 'A', 'D', 'D'),   // the replay layer's pool list (mtl_pool_add calls): cap_padd[]
-    CAP_PDIF = CAP_TAG('P', 'D', 'I', 'F'),   // region bytes that changed before submit k: {u32 region, u32 0, u64 off, u64 len, bytes}...
+    CAP_PDIF = CAP_TAG('P', 'D', 'I', 'F'),   // region bytes that changed before submit k: cap_span + bytes, repeated (bounded per chunk)
     CAP_POBJ = CAP_TAG('P', 'O', 'B', 'J'),   // pool_t objects: cap_pobj[]
     CAP_TOBJ = CAP_TAG('T', 'O', 'B', 'J'),   // tex_t objects referenced by records: {u32 index, u32 0, tex_t (relocated)}...
     CAP_PROG = CAP_TAG('P', 'R', 'O', 'G'),   // programs: cap_prog[]
@@ -38,6 +40,7 @@ enum {
     CAP_PRES = CAP_TAG('P', 'R', 'E', 'S'),   // the present: cap_pres
     CAP_PHSH = CAP_TAG('P', 'H', 'S', 'H'),   // after the frame: every region's 4 KiB block hashes as the live run left them ({u32 region, u32 blocks, u64 hash[blocks]}...), for the replayer to compare
     CAP_LPIX = CAP_TAG('L', 'P', 'I', 'X'),   // the presented frame's pixels as the live run read them (level 0, rows packed, the format and size of cap_pres), for a pixel comparison; optional
+    CAP_FAIL = CAP_TAG('F', 'A', 'I', 'L'),   // text: why this capture cannot be replayed; readers must reject it
     CAP_END_ = CAP_TAG('E', 'N', 'D', ' '),
 };
 enum { CAP_RAW = 0, CAP_LZFSE = 1 };
@@ -57,14 +60,17 @@ static inline int cap_obj_kind(uint64_t v) { uint64_t t = v >> 56; return t > 0x
 static inline uint64_t cap_obj_index(uint64_t v) { return v & ((1ull << 56) - 1); }
 
 // Chunk payloads
+enum { CAP_SPAN_MAX = 16u << 20 };                                           // regions larger than this use sparse CAP_REGN + CAP_RSPA, and CAP_RSPA / CAP_PDIF flush at this size
 typedef struct { uint32_t index, kind; uint64_t old_lo, size; } cap_regn;   // kind 0: pool storage, 1: memory a record points to outside the pools (deferred handles, event words)
+typedef struct { uint32_t region, pad; uint64_t off, len; } cap_span;       // CAP_RSPA / CAP_PDIF entry, followed by len bytes
 typedef struct { uint64_t mem, size; } cap_padd;                             // mem: CAP_ADDR
 typedef struct { uint32_t index, flags; uint64_t mem, size; int32_t vmode, pad; } cap_pobj;
 // ok: bit i = stage i has a key; iface[s]: fingerprint of the bindings and vertex inputs the replay layer resolved for NVN stage s (0 = none), so a replay
 // whose translated shaders take other bindings than the records were made for stops (nvn_replay) instead of drawing with them
-typedef struct { uint32_t index, nstage; uint64_t serial; uint8_t key[6][8]; uint8_t ok, pad[7]; uint64_t iface[6]; } cap_prog;
+typedef struct { uint32_t index, nstage; uint64_t serial; uint8_t key[6][8]; uint8_t ok, depth, pad[6]; uint64_t iface[6]; } cap_prog;   // depth uses a previously zero byte
 typedef struct { uint32_t index; int32_t n; uint64_t pool; int64_t off; int32_t tex_base, samp_base; } cap_dpol;   // pool: CAP_OBJ(CAP_K_POOL)
-typedef struct { int32_t tid; uint8_t ok, has_v, pad[2]; tex_t t; view_t v; } cap_treg;
+// gone: the ID stays registered but its memory pool was finalized (treg_drop_pool_views): t keeps neither its pool nor its storage address, which name memory the game has since reused
+typedef struct { int32_t tid; uint8_t ok, has_v, gone, pad; tex_t t; view_t v; } cap_treg;
 typedef struct { int32_t sid, pad; samp_par p; } cap_sreg;
 // per texture the frame reaches: live = initialized and not finalized (mtl_tex_init); cpu = its host texture is uploaded from its pool (CPU-written, or a texture the
 // flush tracking of DM_GAME_TEX_DIRTY_UPLOAD made packaged): the replay marks it CPU-written so it takes the same path
@@ -87,6 +93,14 @@ int cap_rec_fields(uint32_t op, uint8_t *payload, uint32_t size, const cap_ops *
 int cap_tex_fields(tex_t *t, const cap_ops *ops, void *ctx);
 // Layout fingerprint of every payload struct the walk knows (text): stored in the capture, compared by the replayer
 const char *cap_layout(void);
+int cap_layout_matches(const char *layout, size_t n);
+// Version 1 records physical submission order, not logical queues or wait dependencies.
+// Keep this separate from cap_rec_fields: the scheduler also uses that generic field walk.
+const char *cap_record_unsupported(uint32_t op);
+typedef struct { _Atomic uint64_t first; _Atomic unsigned unsupported; } cap_queue_state;
+enum { CAP_QUEUE_MULTIPLE = 1, CAP_QUEUE_WAIT = 2 };
+void cap_queue_note(cap_queue_state *state, uint64_t serial, int waits);
+const char *cap_queue_unsupported(const cap_queue_state *state);
 
 // Writing: chunks, compressed with LZFSE when that makes them smaller
 typedef struct { FILE *f; uint64_t raw, stored; int err; } cap_writer;
@@ -106,3 +120,5 @@ static inline void cap_buf_free(cap_buf *b) { free(b->p); b->p = NULL; b->n = b-
 // Host hooks (nvn_capture.inc, in nvn_mtl.m): hle_nvn.c calls them at each submit (under the submit lock, before the replay) and each present (before it is queued)
 void nvn_cap_submit(int n, const uint64_t *handles);
 void nvn_cap_present(const tex_t *t, const int crop[4]);
+// Called at logical enqueue, before the scheduler removes waits. Thread-safe; never waits for GPU work.
+void nvn_cap_queue(uint64_t serial, int waits);

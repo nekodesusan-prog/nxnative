@@ -11,6 +11,7 @@ REPO = Path(__file__).resolve().parents[3]
 BIN = REPO / 'dm/gfx/tools/spirv_cross_bin'
 sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
 import dmsh_chain  # noqa: E402
+import tool_lock  # noqa: E402
 
 
 class Pin(unittest.TestCase):
@@ -21,14 +22,14 @@ class Pin(unittest.TestCase):
 
     def test_lock_records_it(self):
         with open(dmsh_chain.LOCK) as f: lock = dict(l.rstrip('\n').split('\t', 1) for l in f if '\t' in l and not l.startswith('#'))
-        self.assertEqual(lock['spirv-cross'], dmsh_chain.sha16(BIN / 'spirv-cross'))
+        self.assertEqual(lock['spirv-cross'], tool_lock.sha16(BIN / 'spirv-cross'))
 
     def test_pinned_release_and_licences(self):
         m = re.search(r'^TAG=(\S+)', (BIN / 'build.sh').read_text(), re.M)
         assert m, 'build.sh pins no TAG'
         tag = m[1]
         r = subprocess.run([str(BIN / 'spirv-cross'), '--revision'], capture_output=True, text=True)
-        self.assertIn(f'Git commit: {tag} ', r.stdout + r.stderr)
+        self.assertIn(f'Git commit: {tag}+ ', r.stdout + r.stderr)   # ordered-ne.patch modifies the pinned upstream source
         self.assertTrue(os.access(BIN / 'spirv-cross', os.X_OK))
         for f in ('LICENSE', 'LICENSES/Apache-2.0.txt', 'LICENSES/MIT.txt'): self.assertTrue((BIN / f).is_file(), f)
 

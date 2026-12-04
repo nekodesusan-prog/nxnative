@@ -25,8 +25,31 @@ the production path. The final fixed host also loads it and walks in Argentum.
 
 The NPDM declares no system resource. Startup sets a `0xC9400000`-byte heap
 inside the profile's 4 GB guest reservation. The application pool remains
-`0xCD500000`, with 256 MB each for alias memory and stacks. No game-specific
-rewriter cuts are used. `pad_layout full` supplies both sticks and the D-pad.
+`0xCD500000`, with 256 MB each for alias memory and stacks. `pad_layout full`
+supplies both sticks and the D-pad.
+
+## Frame rate
+
+The profile defaults to 60 fps. Select **30 fps** in the launcher or use
+`DM_FPS_TARGET=30` with the Mac host. `DM_FPS_TARGET=0` leaves the interval to
+the game. Monolith's native interval controls both the frame wait and the
+nominal simulation step. The shared matcher finds the wait, duration getter
+and setter at different addresses in 1.0.0 and 2.1.0. [Monolith's native frame interval](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval)
+
+The player camera adds a fixed 1/30-second stick turn once per update. The
+same correction used by standalone Torna halves that turn at the engine's
+one-vsync interval, after the stick response curve and sensitivity. It
+matches the two camera functions and their direct call in both builds.
+The rewriter keeps stock timing when it cannot install the required
+correction. [Camera timing rule](patches.py)
+
+On an Apple M6 Mac running macOS 27.2.1, a 15-second window in the King
+Crustip tutorial on 2.1.0 went from 30.1 fps at stock timing to 59.9 fps at
+the profile default. Median frame time went from 33.24 ms to 16.63 ms.
+After the King Crustip fight, a full right-stick hold turned the camera
+3° per update at 30 fps and 1.5° at 60 fps, preserving the 90°/s turn rate.
+Both runs logged the existing title-screen texture type warning described
+below. The 1.0.0 base executable was checked offline.
 
 ## Files and shaders
 
@@ -41,6 +64,74 @@ assets and six in main. Full Mac and iOS compilation passes, including all
 three geometry shaders. DLC gameplay remains unvalidated.
 
 ## Rendering
+
+**Current, iPadOS pipeline validation ([#702](https://github.com/seedds/nxnative/issues/702)):**
+the reported opening-sequence abort is an invalid `Invalid / Depth32Float_Stencil8`
+pipeline, not a confirmed memory kill. The general renderer correction keeps
+[combined depth-stencil formats paired](../../../docs/reference/rendering.md#combined-depth-stencil-formats-stay-paired-in-passes-and-pipeline-keys)
+in physical attachments and live, predicted and historical pipeline keys while
+preserving the unused plane. The log uses the legacy pipeline compiler with
+TBDR off; its original live pass remains unrecorded. The reporter confirms
+`b925591522f0` reaches cutscenes and normal gameplay on iPad. The subsequent
+smearing investigation below identifies another cause of malformed pipeline
+formats; playing and skipping the opening with the complete correction remain
+separate device checks.
+
+**Current, angle-dependent character smearing (2026-10-30):** on an M4 iPad
+(iPadOS 26.6.2), Rex's silhouette and body smear while stationary, change with
+the viewing angle, and can clear when another character walks nearer. The
+`b925591522f0` log uses legacy pipelines, threaded encoding and TBDR off. Frame
+2610 contains 76 var122 skinning draws: 74 execute, but passes 874367 and 874378
+skip the 319-vertex and 56-vertex updates after pipeline rejection. Their
+passes begin with eight color targets and depth/stencil `260/260`, while the
+failed keys contain depth `0x01010104` and stencil `260`.
+
+A device write watchpoint identifies `udc_note_draw`. The nine-element `g_sd`
+ends exactly where `g_pass` begins in this build. Its tenth, 56-byte stencil
+record overlaps the pass cache: write flags at offsets 34/35 change depth
+`0x00000104` to `0x01010104`. The general correction is
+[ten attachment records for eight colors and depth-stencil](../../../docs/reference/rendering.md#ten-attachment-records-for-eight-colors-and-depth-stencil).
+Disabling only the unwritten-store tracking (`g_udc=0`, TBDR still off) in
+the running app clears Rex at the same camera angle; this is a diagnostic
+control, not the shipped fix. AddressSanitizer reproduces the old overflow
+without game files. The corrected ledger and lookahead arrays pass the GPU
+regression; the rebuilt permanent correction still needs iPad testing.
+
+**Resolved, hard-edged dark boxes in the indirect lighting (GitHub issue #643):**
+indoors and under decks a world-space box was much darker than the scene,
+darker with the time of day (Goldmouth Return Port), and elsewhere a lighter
+translucent rectangle. The indirect-lighting pass (`shd_lgt.wishp` var4.3,
+`468bd9c28161136f` / `93d0e7a7c14cdfb0`) reads a per-pixel list of up to four
+light probes from a 640×360 RG32Uint target (slot 7): the index bytes in x,
+then the probes' boxes from `fp_c6` and their cubes from the cube-map array at
+slot 5. The probe boxes build that list with logic operation OR (`lo=7`): the
+writers (`shd_lgt.wishp` var3: `ef07fd3d5046164f`, `aa9a0923524b7e46`,
+`2717a0aa47361bbd`, `d95874c161deb77d`, `f24b58784a33adea`) put their index into
+the next free byte and set a bit in an R32Uint image, and every other fragment
+writes 0. The host drew them with COPY, so the list was replaced fragment by
+fragment. Hand-patching the five writers to OR into their target removed the
+boxes; the general fix is [Logic operations through a library of its own](../../../docs/reference/rendering.md#logic-operations-through-a-library-of-its-own).
+The reporter's lead,
+3 of 21 64×64 cube-map arrays with few non-zero bytes, counts guest memory the
+CPU wrote and does not bear on it.
+
+**Resolved, stretched geometry streaks (GitHub issue #643):** for a frame, a
+character's mesh stretched into a wedge or sheet reaching another character
+(the Nopon by Bonbon in the Argentum Bazaar, the pink Nopon and the diving-suit
+NPCs at Goldmouth Return Port), and other characters missing in that frame;
+about one frame in a hundred near the crates at the spawn. Skinning runs as
+vertex-only draws (`shd_post.wishp` var122: `fa456dcb6b05c2ce`,
+`0cf988e8a8ea2aee`, `bce3419b07cb2f3d`, `3fb8ebc13eb37ad7`) that write blended
+bone matrices, 48 bytes per slot at `gl_VertexIndex`, from slot 0 of one
+384,000-byte storage buffer, which the character's draws read; each is preceded
+by ORDER_PRIMITIVES (bits `0x1`) and followed by `0x21`. One frame had 91 such
+draws, 43 in the same Metal pass as the previous character's draws. Fix:
+[Ordering barriers before a draw that writes](../../../docs/reference/rendering.md#ordering-barriers-before-a-draw-that-writes);
+with it, 104 a frame take a barrier inside the pass, none ends it, and no streak
+showed in 288 frames at the spawn. The `cb_extent.tsv` lead of the report is
+not it: the 256 shaders it counts are the `c1_full.tsv` rows, whose
+`gl_VertexIndex` reads go to the shader's own constant table (a full 64 KiB
+each), and the slot-1 extent it names is for reads at fixed indices.
 
 **Resolved, dark and inside-out geometry:** the game creates its queue before
 switching the device from the default lower-left origin to upper-left
@@ -92,6 +183,15 @@ to a visible defect is not established.
 
 ## Validation
 
+- **2026-11-17: recorded viewport-origin regression.** The full 65-second
+  fresh-save route into the King Crustip tutorial passes on main `cc7a9df5`
+  and with the [recording-device origin correction](../../../docs/reference/rendering.md#viewport-origin-belongs-to-the-recording-device)
+  (Apple M6, macOS 27.2, Xcode 27.2). Both reach the route's frame target;
+  screenshots at 46 and 58 seconds have identical perceptual hashes and
+  mean RGB thumbnail differences of 0.07/255. Both run at 30.1 fps with 33.28 ms p99
+  frame time, and there are no new red diagnostics. This checks the game's
+  viewport replay and independent queue raster origin; the cross-device
+  movie case is covered by the synthetic fixture, not by this game's route.
 - Python tool suite: 292 tests pass, 16 skipped. The complete Metal graphics
   suite passes. The queue-origin fixture passes 389 checks in each encoding
   mode, including actual culling, fragment facing and attachment coverage.
@@ -193,6 +293,12 @@ that diagnostic launch did not yet have a shader map configured.
 
 ## Found on this game
 
+- [Ten attachment records for eight colors and depth-stencil](../../../docs/reference/rendering.md#ten-attachment-records-for-eight-colors-and-depth-stencil): the iPad character smear and malformed skinning pipeline formats.
+- [Combined depth-stencil formats stay paired in passes and pipeline keys](../../../docs/reference/rendering.md#combined-depth-stencil-formats-stay-paired-in-passes-and-pipeline-keys): combined storage on iPadOS; see [Rendering](#rendering).
 - [Monolith ARH1, XBC1 and HCPS/SLCT shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers).
 - [Queue initialization captures the raster origin](../../../docs/reference/rendering.md#queue-initialization-captures-the-raster-origin).
+- [Logic operations through a library of its own](../../../docs/reference/rendering.md#logic-operations-through-a-library-of-its-own): the light probe lists; see [Rendering](#rendering).
+- [Ordering barriers before a draw that writes](../../../docs/reference/rendering.md#ordering-barriers-before-a-draw-that-writes): the skinning draws; see [Rendering](#rendering).
 - [Present thread rescues a silent display link](../../../docs/reference/frame-rate.md#present-thread-rescues-a-silent-display-link): the motion review's windowed timing comparison is confounded by repeated stalls; see [Controller motion review](#controller-motion-review).
+- [LDC's 16-bit immediate: signed beside a register, the address alone](../../../docs/reference/shaders.md#ldcs-16-bit-immediate-signed-beside-a-register-the-address-alone): 76 pixel shaders read c6 at R − 8 to R − 128, the case that keeps the immediate signed beside a register.
+- [Maxwell FMUL / FFMA .FMZ](../../../docs/reference/shaders.md#maxwell-fmul--ffma-fmz): particle compute shaders using `.FMZ` read against the Maxwell instruction encoding (no visible difference observed).
