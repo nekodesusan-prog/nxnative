@@ -26,6 +26,8 @@
 #   · BEA (NintendoWare Bezel Engine archives, Big Brain Academy: Brain vs. Brain): BNSH in the .bfsha entries of the archives (zstd entries), see bea_members
 #   · MGFX (MonoGame effects, Celeste, Bastion): the effects in its XNB files and SpriteBatch's in main, each shader a control section and a code area (version 5: a whole GLSLC output), see mgfx_effect
 #   · dvdbnd (FromSoftware, Dark Souls Remastered): GLSLC outputs in the BND3 archives (DCX zlib entries) of the .bdt files, indexed by the .bhd5 beside each, see bhd5_entries and bdt_shaders
+#   · shaderbnd / shaderbdlebnd (FromSoftware, ELDEN RING Tarnished Edition, Switch 2): NVN2 stages in CGSB containers, in BND4 archives (bundles nested one level), each archive a DCX of zlib
+#     or Oodle Kraken (the game's own decoder), see fromsoft_shaders
 #   · data.arc (Super Smash Bros. Ultimate, smash_arc.py): GLSLC outputs in its SSBH shader databases and BNSH in its effects and UI layouts, each of its current files (zstd) scanned, see smash_arc_jobs
 #   · PKZ (PlatinumGames, Bayonetta 3): shader objects (VSO / PSO / CSO / HSO / DSO, a control section and a code area each) in the DAT archives of the PKZ entries (Oodle Kraken, decoded by the
 #       game's own decoder in the Mac host), see pkz_entries, pgdat_members and pg_shader
@@ -2924,13 +2926,56 @@ def bdt_jobs(files, parts=64):
 
 def undcx(d, label):
     """FromSoftware's DCX container (big-endian): 'DCX\\0', +0x18 'DCS\\0' u32 length, u32 stored length, +0x24 'DCP\\0' + the method, +0x44 'DCA\\0' u32 8, then the stream. Dark Souls Remastered
-    uses only DFLT (a zlib stream) on all 5,184 of its DCX entries"""
+    uses only DFLT (a zlib stream) on all 5,184 of its DCX entries; ELDEN RING's shader archives are DFLT or KRAK (Oodle Kraken, decoded by the game's own decoder: oodle)"""
     import zlib
     n, csz = struct.unpack_from('>II', d, 0x1c)
-    if d[0x28:0x2c] != b'DFLT' or d[0x44:0x48] != b'DCA\0': red(f'{label}: DCX method {d[0x28:0x2c]}: only DFLT is known')
-    out = zlib.decompress(d[0x4c:0x4c + csz])
+    method = d[0x28:0x2c]
+    if method not in (b'DFLT', b'KRAK') or d[0x44:0x48] != b'DCA\0': red(f'{label}: DCX method {method}: only DFLT and KRAK are known')
+    out = zlib.decompress(d[0x4c:0x4c + csz]) if method == b'DFLT' else oodle(bytes(d[0x4c:0x4c + csz]), n)
     if len(out) != n: red(f'{label}: DCX holds {len(out):#x} bytes, its header says {n:#x}')
     return out
+
+BND4, CGSB = b'BND4', b'CGSB'
+def bnd4_members(d, label):
+    """FromSoftware's BND4 archive (ELDEN RING's shader archives): 'BND4', +0x09 big-endian, +0x0c i32 count, +0x10 i64 0x40, +0x18 version, +0x20 i64 entry size, +0x28 i64 headers end,
+    +0x30 u8 Unicode names, u8 format; entries from +0x40, as formats 0x74 (the archives) and 0x54 (the .shaderbdle bundles inside them) lay them out (0x24 bytes: u8 flags, 3 bytes 0, i32 -1,
+    i64 stored length, i64 length, u32 offset, i32 ID, u32 name offset). Names are UTF-16 (Unicode) or Shift JIS. → (name, data) of each entry"""
+    cnt, = struct.unpack_from('<i', d, 0x0c); esz, = struct.unpack_from('<q', d, 0x20)
+    if d[9] or d[0x31] not in (0x74, 0x54) or esz != 0x24: red(f'{label}: BND4 big-endian {d[9]}, format {d[0x31]:#x}, entry size {esz:#x}: only little-endian formats 0x74 and 0x54 (0x24-byte entries) are known')
+    wide = d[0x30] == 1
+    for i in range(cnt):
+        _, stored, n, off, _, nm = struct.unpack_from('<B3x4xqqIiI', d, 0x40 + esz * i)
+        if stored != n: red(f'{label}: BND4 entry {i} is compressed ({stored:#x} of {n:#x} bytes)')
+        if wide:
+            e = nm
+            while d[e:e + 2] != b'\0\0': e += 2
+            name = bytes(d[nm:e]).decode('utf-16-le', 'replace')
+        else: name = bytes(d[nm:d.index(b'\0', nm)]).decode('shift-jis', 'replace')
+        yield name.replace('\\', '/').rsplit('/', 1)[-1], d[off:off + n]
+
+def cgsb_shader(d, label):
+    """FromSoftware's compiled shader container (ELDEN RING's .vpo / .ppo / .cpo / .gpo / .hpo / .dpo BND4 entries): 'CGSB', u32 0x00112233, u32 1, u32 stage, +0x10 u64 the offset of
+    the platform block: 'NVN ', u32 1, u64 0, then four {u64 offset, u64 length} from the container's start: the code area (Ampere, 0x80-byte SPH first), the NVN2 control section (0xd8),
+    reflection, and (vertex shaders) the attribute block. → (label, stage, control, code), or None (red) for another platform or an inconsistent one"""
+    h, = struct.unpack_from('<Q', d, 0x10)
+    if d[4:8] != b'\x33\x22\x11\x00' or d[h:h + 4] != b'NVN ': red(f'{label}: CGSB version {d[4:8].hex()}, platform {bytes(d[h:h + 4])!r}: only version 0x00112233 NVN is known'); return None
+    (co, cn), (to, tn) = struct.unpack_from('<QQ', d, h + 0x10), struct.unpack_from('<QQ', d, h + 0x20)
+    ctl, code = bytes(d[to:to + tn]), bytes(d[co:co + cn])
+    st = nvn2_stage(ctl, code) if nvn2_ctl(ctl) else None
+    why = check(label, st, ctl, code) if st else 'no NVN2 control section'
+    if why: red(f'{label}: {why}'); return None
+    return label, st, ctl, code
+
+def fromsoft_shaders(d, label, out):
+    """ELDEN RING's shader archives (shader/*.shaderbnd.dcx, *.shaderbdlebnd.dcx): a DCX (DFLT or KRAK) of a BND4 of CGSB shaders, or of a BND4 of BND4 bundles (.shaderbdle, one per material:
+    SpeedTree_<id>.shaderbdle holds that material's vertex and pixel variants and an SMD .metaparam). 1,252 shaders in the six DFLT archives, every stage the one its extension names. The engine
+    combines vertex and pixel shaders per draw, so they are paired as single-stage programs (separable_pairs), as Dark Souls Remastered's are"""
+    if d[:4] == DCX: d = undcx(d, label)
+    if d[:4] == CGSB:
+        if (s := cgsb_shader(d, label)): out.append(s)
+        return
+    if d[:4] != BND4: return   # .metaparam (SMD) and other members
+    for nm, b in bnd4_members(d, label): fromsoft_shaders(b, f'{label}/{nm}', out)
 
 def bnd3_members(d, label):
     """FromSoftware's BND3 archive: 'BND3', 8 bytes of version, u8 format, u8 big-endian, u8 bit-big-endian, u8 0, i32 count, i32 header end, 8 bytes 0, then count 28-byte entries {u8 flags, 3 bytes 0,
@@ -6229,6 +6274,9 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == VU_APF:   # a Vector Unit APF package (apf_shaders): every entry decoded and scanned, without reading the package whole
         apf_shaders(path, rel, found)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == DCX and path.endswith(('.shaderbnd.dcx', '.shaderbdlebnd.dcx')):   # FromSoftware's shader archives (ELDEN RING; profile_guess.py FROMSOFT_SHADER_ARCHIVES)
+        with open(path, 'rb') as f: fromsoft_shaders(f.read(), '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head == KTGL_DATABIN and rel.rsplit('/', 1)[-1] in ('databin', 'patchbin'):
         found = ktgl_databin_shaders(path, '/' + rel)

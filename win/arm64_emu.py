@@ -17,6 +17,8 @@ TRAP_BASE = 0xFFFE_0000     # one 4-byte slot (a ret) per trapped import
 STACK_TOP, STACK_SIZE = 0x7F00_0000_0000, 32 << 20
 HEAP_BASE = 0x6000_0000_0000
 TLS_BASE = 0x5F00_0000_0000
+TLSDESC_STUB = 0xFFFD_0000  # the TLS descriptor resolver: ldr x0, [x0, #8]; ret (the descriptor's second word is the variable's offset from the thread pointer)
+TLS_SLOT = 0x1000           # static TLS: module i's block at thread pointer + 16 + i * TLS_SLOT (zero-filled: the modules' TLS initial images are not copied)
 
 
 class EmuError(RuntimeError): pass
@@ -94,11 +96,20 @@ class Machine:
         self.traps, self.trap_names = {}, []
         uc.mem_map(TRAP_BASE, 0x10000, UC_PROT_ALL); uc.mem_map(STOP & ~0xffff, 0x10000, UC_PROT_ALL) if (STOP & ~0xffff) != TRAP_BASE else None
         uc.mem_write(TRAP_BASE, b'\xc0\x03\x5f\xd6' * (0x10000 // 4))   # ret
+        uc.mem_map(TLSDESC_STUB, 0x10000, UC_PROT_ALL); uc.mem_write(TLSDESC_STUB, struct.pack('<II', 0xF9400400, 0xD65F03C0))
         exports = {}
         for m in self.mods:
             for n, v in m.exports.items(): exports.setdefault(n, m.base + v)
-        for m in self.mods:
+        for mi, m in enumerate(self.mods):
             for off, typ, si, add in m.relocs():
+                if typ in (1028, 1029, 1030, 1031):   # TLS (a libc module, ELDEN RING's subsdk0): DTPMOD64, DTPREL64, TPREL64, TLSDESC, as static TLS
+                    n, v, sh = m.syms[si] if si else ('', 0, 1)
+                    tp_off = 16 + mi * TLS_SLOT + (v if sh else 0) + add
+                    if typ == 1028: val = mi + 1
+                    elif typ == 1029: val = (v if sh else 0) + add
+                    elif typ == 1030: val = tp_off
+                    else: struct.pack_into('<Q', m.img, off + 8, tp_off & 0xffffffffffffffff); val = TLSDESC_STUB
+                    struct.pack_into('<Q', m.img, off, val & 0xffffffffffffffff); continue
                 if typ == 1027: val = m.base + add                                   # R_AARCH64_RELATIVE
                 elif typ in (257, 1025, 1026):                                        # ABS64, GLOB_DAT, JUMP_SLOT
                     n, v, sh = m.syms[si]

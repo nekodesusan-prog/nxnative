@@ -210,7 +210,7 @@ winget install --id LLVM.LLVM -e
 winget install --id Microsoft.DotNet.SDK.10 -e
 winget install --id KhronosGroup.VulkanSDK -e
 winget install --id Meta.Zstandard -e
-python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"
+python -m pip install lz4 capstone fonttools pillow unicorn "backports.zstd; python_version < '3.14'"
 ```
 
 You need Python 3.10 or later from [python.org](https://www.python.org/downloads/). Check "Add python.exe to PATH" when you install it.

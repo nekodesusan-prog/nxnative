@@ -61,7 +61,7 @@ The detection rules are in `dm/games/profile_guess.py`. The other games do not n
 
 Run `python win/doctor.py`. It lists what is missing and where to get it:
 
-1. **Python 3.10+**, then: `python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"`
+1. **Python 3.10+**, then: `python -m pip install lz4 capstone fonttools pillow unicorn "backports.zstd; python_version < '3.14'"` (`unicorn` runs a game's own Oodle decoder, `win/oodle_emu.py`: only games with Oodle-compressed shaders need it)
 2. **.NET SDK 10** (x64)
 3. **LLVM for Windows** 20 or later (`LLVM-*-win64.exe`; it includes `clang.exe` and `ld64.lld.exe`)
 4. **Metal Developer Tools for Windows**, from developer.apple.com/download (free Apple ID)
