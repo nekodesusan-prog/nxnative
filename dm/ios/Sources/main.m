@@ -79,6 +79,7 @@ static NSString *romfs_locate(NSString *prog) {   // prog: a game of several pro
             NSFileManager *bfm = [NSFileManager new];
             for (NSString *n in [bfm contentsOfDirectoryAtPath:tmp error:nil]) if ([n hasPrefix:@"romfs-old-"]) [bfm removeItemAtPath:[tmp stringByAppendingPathComponent:n] error:nil];
         });
+        g_data_root = doc;   // a split build's msl/ and aoc/ beside the image (data_dir); none there: the app's own
         return img;
     }
     NSString *bundledImage = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.img"];
@@ -94,6 +95,10 @@ static NSString *romfs_locate(NSString *prog) {   // prog: a game of several pro
     for (NSString *r in roots) {
         NSString *d = [r stringByAppendingPathComponent:@"romfs"];
         if ([fm fileExistsAtPath:[d stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) { g_data_root = r; return d; }
+        // a split build of an image extraction (a NUP, win/build_app.py): <folder>/romfs.img with msl/ beside it
+        if (![r isEqualToString:NSBundle.mainBundle.resourcePath])
+            for (NSString *img in romfs_document_images(r))
+                if (romfs_image_complete(img) && romfs_identity_accepts(img)) { g_data_root = r; return img; }
     }
     return nil;
 }

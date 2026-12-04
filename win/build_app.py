@@ -379,7 +379,6 @@ def main():
     r = subprocess.run([sys.executable, str(DM / 'tools/romfs.py'), str(romfs), marker], capture_output=True, text=True)
     if r.returncode: die(f'no RomFS at {romfs} (missing {marker})')
     if image and env.get('NXW_MODS_ROMFS'): die('mods\' RomFS folders are laid over a RomFS folder, and this extraction is one RomFS image (RomFS.img)')
-    if image and env.get('NXW_SPLIT_DATA', '') not in ('', '0'): die('a split build copies the RomFS as a folder, and this extraction is one RomFS image (RomFS.img): build without --split-data')
     if env.get('NXW_MODS_ROMFS'):   # mods' RomFS folders (win/mods.py): hard links of the game's files with the mods' laid over them
         import mods as nxw_mods
         romfs = nxw_mods.overlay_romfs(romfs, env['NXW_MODS_ROMFS'].split(os.pathsep), w / 'build/romfs_mods', log=t)
@@ -523,7 +522,8 @@ def main():
         msl_src = msl_ios / msldir
         msl_rel = f'msl/{msldir}'
         if msldir.startswith('b-') and str(shader_lib.view(msl_src)).endswith('.img'): msl_src, msl_rel = shader_lib.image_of(msl_src), f'msl/{msldir}.img'
-        split_data(data, {'romfs': romfs, msl_rel: msl_src, **({'aoc': aoc} if has_aoc else {})},
+        # an image extraction (a NUP) goes as romfs.img, which main.m romfs_locate finds in Documents or Documents/<folder>, msl/ beside it
+        split_data(data, {('romfs.img' if image else 'romfs'): romfs, msl_rel: msl_src, **({'aoc': aoc} if has_aoc else {})},
                    f'game\t{game}\nbundle_id\t{bundle_id}\nversion\t{version}\nchain\t{v}\ngfx\t{gfx}\n', name, skip_suffix=('_bp.metallib',) if skip_bp else ())
     else:
         if not copy_romfs:

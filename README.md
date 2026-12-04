@@ -311,7 +311,7 @@ Only `--platform ios` builds on Windows. `--prepare-xcode` and the Mac platforms
 A normal IPA carries the game files, so signing and installing a 3 GB game takes minutes, every 7 days with a free Apple ID. A split build keeps them apart:
 
 - `<Game>.ipa`: only the app (Balatro: 10 MB). Sideloadly signs and installs it in seconds.
-- `<Game>-data\`: `romfs\`, `msl\` (the shader libraries) and `aoc\` (DLC), hard-linked from the build, so it takes no extra disk space. Its `README.txt` repeats these steps.
+- `<Game>-data\`: `romfs\`, `msl\` (the shader libraries) and `aoc\` (DLC), hard-linked from the build, so it takes no extra disk space. A game built from a `.nup` file has one `romfs.img` file in place of `romfs\`. Its `README.txt` repeats these steps.
 
 Install the IPA, open the app once (it says the game files are missing), then copy the whole `<Game>-data` folder into the app's Documents:
 

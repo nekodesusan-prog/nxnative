@@ -49,6 +49,39 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
         import signal as _sig
         for _n, _v in (('SIGHUP', _sig.SIGBREAK), ('SIGKILL', 9), ('SIGSTOP', 19), ('SIGCONT', 18)):
             if not hasattr(_sig, _n): setattr(_sig, _n, _v)
+        # Windows has no fork (multiprocessing's 'fork' context) and no signal.pthread_sigmask. Upstream's forked pools have a serial or threaded mode; make it the default, for this
+        # process and every tool it starts: patch_nso.py's in_parallel (x18 scan, spin waits) runs in one process; dmsh_build.py finishes shaders in threads (DMSH_PROCS=0)
+        os.environ.setdefault('DM_REWRITE_J', '1')
+        os.environ.setdefault('DMSH_PROCS', '0')
+    if os.name == 'nt' and not hasattr(os, 'pread'):
+        # os.pread (dmsh_build.py's shader package index, pack_ipa.py, romfs.py): ReadFile at an offset (OVERLAPPED). On a synchronous handle that moves the file pointer, which POSIX pread
+        # leaves alone, so the position is put back; one lock keeps threads that share a descriptor (dmsh_build.py's threaded shader workers) from seeing the moved pointer
+        import msvcrt, threading
+        from ctypes import wintypes as _wt
+        class _OV(ctypes.Structure):
+            _fields_ = [('Internal', ctypes.c_void_p), ('InternalHigh', ctypes.c_void_p), ('Offset', _wt.DWORD), ('OffsetHigh', _wt.DWORD), ('hEvent', _wt.HANDLE)]
+        _k32p = ctypes.WinDLL('kernel32', use_last_error=True)
+        _k32p.ReadFile.argtypes = [_wt.HANDLE, ctypes.c_void_p, _wt.DWORD, ctypes.POINTER(_wt.DWORD), ctypes.POINTER(_OV)]
+        _pread_lock = threading.Lock()
+        def _pread(fd, n, offset):
+            if n < 0 or offset < 0: raise OSError(22, 'Invalid argument')
+            h, buf, got = msvcrt.get_osfhandle(fd), ctypes.create_string_buffer(n), 0
+            with _pread_lock:
+                cur = os.lseek(fd, 0, os.SEEK_CUR)
+                try:
+                    while got < n:
+                        ov, done = _OV(), _wt.DWORD(0)
+                        at = offset + got; ov.Offset, ov.OffsetHigh = at & 0xFFFFFFFF, at >> 32
+                        step = min(n - got, 1 << 30)
+                        if not _k32p.ReadFile(h, ctypes.addressof(buf) + got, step, ctypes.byref(done), ctypes.byref(ov)):
+                            e = ctypes.get_last_error()
+                            if e == 38: break   # ERROR_HANDLE_EOF: a short read, as pread at the end of a file
+                            raise ctypes.WinError(e)
+                        if not done.value: break
+                        got += done.value
+                finally: os.lseek(fd, cur, os.SEEK_SET)
+            return buf.raw[:got]
+        os.pread = _pread
     if os.name == 'nt' and 'fcntl' not in sys.modules:
         # fcntl.flock (shader_cache.py, tree_tar.py, regress.py ...): Windows has no fcntl; nxw_fcntl.py does flock on LockFileEx
         sys.path.insert(0, str(Path(__file__).resolve().parent)); import nxw_fcntl; sys.path.pop(0)
@@ -115,7 +148,50 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
         if not exe: return None
         return t.cmd(exe) + (x.metal_args(sdk, rest[3:]) if tool == 'metal' else rest[3:])
 
+    # Apple's Metal tools for Windows (metal.exe, metallib.exe, ...) split every path argument at its spaces, quoted or not (`metal -c "D:\My Games\a.metal"`: no such file 'D:\My').
+    # 8.3 short names are off on many volumes, so a path with a space is rewritten through a directory junction (no admin rights needed) whose own path has none:
+    # <LOCALAPPDATA>\nxw_nospace\<hash of the folder> → the deepest folder whose name has a space, plus the rest of the path. A file name that itself has a space is left as it is.
+    import re as _re, threading as _thr, hashlib as _hl
+    _JLOCK, _JDONE = _thr.Lock(), {}
+    _DRIVE = _re.compile(r'[A-Za-z]:[\\/]')
+    def _junction_root():
+        for r in (os.environ.get('LOCALAPPDATA'), (os.environ.get('SystemDrive') or 'C:') + '\\'):
+            if r and ' ' not in r: return os.path.join(r, 'nxw_nospace')
+        return None
+    def _nospace(a):
+        if not isinstance(a, str) or ' ' not in a or os.name != 'nt': return a
+        m = _DRIVE.search(a)
+        if not m: return a
+        prefix, p = a[:m.start()], a[m.start():]
+        parts = _re.split(r'[\\/]', p)
+        k = max((i for i, c in enumerate(parts) if ' ' in c), default=-1)
+        if k < 0: return a
+        base = '\\'.join(parts[:k + 1])
+        if not os.path.isdir(base): return a   # a file name with a space, or a folder that does not exist yet
+        root = _junction_root()
+        if not root: return a
+        link = os.path.join(root, _hl.sha1(os.path.normcase(os.path.abspath(base)).encode('utf-8')).hexdigest()[:16])
+        with _JLOCK:
+            if link not in _JDONE:
+                try:
+                    import _winapi
+                    os.makedirs(root, exist_ok=True)
+                    if not os.path.isdir(link): _winapi.CreateJunction(os.path.abspath(base), link)
+                    _JDONE[link] = os.path.isdir(link)
+                except OSError: _JDONE[link] = False
+        if not _JDONE[link]: return a
+        return prefix + '\\'.join([link] + parts[k + 1:])
+    def _metal_nospace(cmd):
+        if not cmd or not isinstance(cmd[0], str): return cmd
+        b = cmd[0].replace('\\', '/').rsplit('/', 1)[-1].lower()
+        if not (b.startswith('metal') and b.endswith('.exe')): return cmd
+        return [cmd[0]] + [_nospace(a) for a in cmd[1:]]
+
     def _map(args):
+        out = _map1(args)
+        return _metal_nospace(out) if isinstance(out, list) else out
+
+    def _map1(args):
         if isinstance(args, (str, bytes)) or not args: return args
         args = [os.fspath(a) if isinstance(a, os.PathLike) else a for a in args]
         if not isinstance(args[0], str): return args
